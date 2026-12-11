@@ -3,12 +3,34 @@ use std::collections::HashMap;
 
 use super::gguf::GgufFile;
 
-/// Minimal chat message representation for Qwen4 ChatML formatting.
+/// Tool call record attached to an assistant ChatML message.
+#[derive(Debug, Clone)]
+pub struct ChatToolCall {
+    pub id: Option<String>,
+    pub name: String,
+    pub arguments: serde_json::Value,
+}
+
+/// Chat message representation for Qwen4 ChatML formatting (including tools & tool results).
 #[derive(Debug, Clone)]
 pub struct ChatMessage {
     pub role: String,
     pub content: String,
     pub reasoning: Option<String>,
+    pub tool_calls: Vec<ChatToolCall>,
+    pub tool_call_id: Option<String>,
+}
+
+impl ChatMessage {
+    pub fn text(role: impl Into<String>, content: impl Into<String>) -> Self {
+        Self {
+            role: role.into(),
+            content: content.into(),
+            reasoning: None,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        }
+    }
 }
 
 /// Incremental UTF-8 decoder for streaming BPE tokens that may split multi-byte UTF-8 sequences.
@@ -76,6 +98,10 @@ pub struct BpeTokenizer {
     pub im_end_id: u32,
     pub think_start_id: u32,
     pub think_end_id: u32,
+    pub tool_call_start_id: u32,
+    pub tool_call_end_id: u32,
+    pub tool_response_start_id: u32,
+    pub tool_response_end_id: u32,
 }
 
 impl BpeTokenizer {
@@ -97,6 +123,10 @@ impl BpeTokenizer {
         let im_end_id = token_to_id.get("<|im_end|>").copied().unwrap_or(eos_id);
         let think_start_id = token_to_id.get("<think>").copied().unwrap_or(248068);
         let think_end_id = token_to_id.get("</think>").copied().unwrap_or(248069);
+        let tool_call_start_id = token_to_id.get("<tool_call>").copied().unwrap_or(248058);
+        let tool_call_end_id = token_to_id.get("</tool_call>").copied().unwrap_or(248059);
+        let tool_response_start_id = token_to_id.get("<tool_response>").copied().unwrap_or(248066);
+        let tool_response_end_id = token_to_id.get("</tool_response>").copied().unwrap_or(248067);
 
         let mut merges = HashMap::with_capacity(merges_raw.len());
         for (rank, m) in merges_raw.iter().enumerate() {
@@ -139,6 +169,10 @@ impl BpeTokenizer {
             im_end_id,
             think_start_id,
             think_end_id,
+            tool_call_start_id,
+            tool_call_end_id,
+            tool_response_start_id,
+            tool_response_end_id,
         })
     }
 
@@ -155,6 +189,10 @@ impl BpeTokenizer {
             || id == self.im_end_id
             || id == self.think_start_id
             || id == self.think_end_id
+            || id == self.tool_call_start_id
+            || id == self.tool_call_end_id
+            || id == self.tool_response_start_id
+            || id == self.tool_response_end_id
     }
 
     /// Encode plain text (no special token injection) using GPT-2/Qwen4 byte-level BPE.
@@ -223,23 +261,127 @@ impl BpeTokenizer {
         ids
     }
 
-    /// Apply Qwen4 ChatML template (exact token IDs, immune to special-token injection!).
-    /// Returns `(prompt_token_ids, system_prefix_end_len)`.
+    /// Apply Qwen4 ChatML template without tools (backward-compatible wrapper).
     pub fn encode_chat(
         &self,
         messages: &[ChatMessage],
         enable_thinking: bool,
     ) -> (Vec<u32>, Option<usize>) {
-        let mut ids = Vec::with_capacity(256);
+        self.encode_chat_with_tools(messages, &[], enable_thinking, None)
+    }
+
+    /// Apply official Qwen4 ChatML template including native `<tools>` XML schema injection,
+    /// `<tool_call>` special token IDs, multi-turn `assistant.tool_calls`, and `tool_call_id`
+    /// ordering (exact match with Qwen4 GGUF `tokenizer.chat_template`, immune to injection!).
+    /// Returns `(prompt_token_ids, system_prefix_end_len)`.
+    pub fn encode_chat_with_tools(
+        &self,
+        messages: &[ChatMessage],
+        tools: &[serde_json::Value],
+        enable_thinking: bool,
+        reasoning_effort: Option<&str>,
+    ) -> (Vec<u32>, Option<usize>) {
+        let mut ids = Vec::with_capacity(if tools.is_empty() { 256 } else { 1024 });
         let mut system_end: Option<usize> = None;
 
-        let last_user_idx = messages
+        // 1. Official Qwen4 system preamble when tools are supplied (cached as shared Prefix State!)
+        if !tools.is_empty() {
+            let effort = if !enable_thinking {
+                "off"
+            } else {
+                match reasoning_effort {
+                    Some("low") => "low",
+                    Some("xhigh") => "xhigh",
+                    _ => "high",
+                }
+            };
+            ids.push(self.im_start_id);
+            ids.extend(self.encode(&format!(
+                "system\nReasoning effort is set to {effort}.\n\n\
+                 # Tools\n\n\
+                 You may call one or more functions to assist with the user query.\n\n\
+                 You are provided with function signatures within <tools></tools> XML tags:\n\
+                 <tools>\n"
+            )));
+            for tool in tools {
+                let normalized = if tool.get("type").and_then(|v| v.as_str()) == Some("function")
+                    && tool.get("function").is_some()
+                {
+                    tool.clone()
+                } else if let Some(f) = tool.get("function") {
+                    serde_json::json!({ "type": "function", "function": f })
+                } else {
+                    serde_json::json!({ "type": "function", "function": tool })
+                };
+                if let Ok(s) = serde_json::to_string(&normalized) {
+                    ids.extend(self.encode(&s));
+                    ids.extend(self.encode("\n"));
+                }
+            }
+            ids.extend(self.encode(
+                "</tools>\n\nIf you choose to call a function, use exactly this format:\n",
+            ));
+            ids.push(self.tool_call_start_id);
+            ids.extend(self.encode(
+                "\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n",
+            ));
+            ids.push(self.tool_call_end_id);
+            ids.push(self.im_end_id);
+            ids.extend(self.encode("\n"));
+            system_end = Some(ids.len());
+        }
+
+        // 2. Reorder consecutive `role == "tool"` runs to match preceding assistant `tool_calls[].id` order
+        let mut ordered: Vec<&ChatMessage> = Vec::with_capacity(messages.len());
+        let mut last_call_ids: Vec<String> = Vec::new();
+        let mut pending_tools: Vec<(Option<usize>, usize, &ChatMessage)> = Vec::new();
+        let mut unresolved = false;
+        fn flush_tools<'a>(
+            ordered: &mut Vec<&'a ChatMessage>,
+            pending: &mut Vec<(Option<usize>, usize, &'a ChatMessage)>,
+            unres: &mut bool,
+        ) {
+            if !pending.is_empty() {
+                if !*unres {
+                    pending.sort_by_key(|&(pos, orig, _)| (pos.unwrap_or(usize::MAX), orig));
+                }
+                for (_, _, m) in pending.drain(..) {
+                    ordered.push(m);
+                }
+                *unres = false;
+            }
+        }
+        for (orig_i, m) in messages.iter().enumerate() {
+            if m.role == "tool" {
+                let matched_pos = m
+                    .tool_call_id
+                    .as_deref()
+                    .and_then(|cid| last_call_ids.iter().position(|x| x == cid));
+                if matched_pos.is_none() {
+                    unresolved = true;
+                }
+                pending_tools.push((matched_pos, orig_i, m));
+            } else {
+                flush_tools(&mut ordered, &mut pending_tools, &mut unresolved);
+                if m.role == "assistant" {
+                    last_call_ids = m
+                        .tool_calls
+                        .iter()
+                        .filter_map(|tc| tc.id.clone())
+                        .collect();
+                }
+                ordered.push(m);
+            }
+        }
+        flush_tools(&mut ordered, &mut pending_tools, &mut unresolved);
+
+        let last_user_idx = ordered
             .iter()
             .rposition(|m| m.role == "user")
             .map(|i| i as isize)
             .unwrap_or(-1);
 
-        for (idx, msg) in messages.iter().enumerate() {
+        for (idx, msg) in ordered.iter().enumerate() {
             let role = if msg.role == "developer" {
                 "system"
             } else {
@@ -267,6 +409,26 @@ impl BpeTokenizer {
                     }
                     ids.push(self.think_end_id);
                     ids.extend(self.encode(msg.content.trim()));
+                    for tc in &msg.tool_calls {
+                        ids.push(self.tool_call_start_id);
+                        ids.extend(self.encode(&format!("\n<function={}>\n", tc.name)));
+                        if let Some(obj) = tc.arguments.as_object() {
+                            for (k, v) in obj {
+                                ids.extend(self.encode(&format!("<parameter={k}>\n")));
+                                match v {
+                                    serde_json::Value::String(s) => ids.extend(self.encode(s)),
+                                    other => {
+                                        if let Ok(js) = serde_json::to_string(other) {
+                                            ids.extend(self.encode(&js));
+                                        }
+                                    }
+                                }
+                                ids.extend(self.encode("\n</parameter>\n"));
+                            }
+                        }
+                        ids.extend(self.encode("</function>\n"));
+                        ids.push(self.tool_call_end_id);
+                    }
                     ids.push(self.im_end_id);
                     ids.extend(self.encode("\n"));
                 }

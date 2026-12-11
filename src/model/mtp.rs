@@ -1780,6 +1780,21 @@ impl SpeculativeEngine {
         Ok((accepted, total_gpu_s))
     }
 
+    pub fn uma_bytes(&self) -> u64 {
+        let mtp_b = self
+            .mtp
+            .as_ref()
+            .map(|m| m.arena.total_used + m.k_cache.size + m.v_cache.size)
+            .unwrap_or(0);
+        mtp_b
+            + self.scratch.buf.size
+            + self.scratch.dn_states_opt.size
+            + self.scratch.dn_conv_opt.size
+            + self.scratch.ple_conv_opt.size
+            + self.scratch.commit_conv_out.size
+            + self.scratch.commit_qkvz.size
+    }
+
     pub fn destroy(self, device: &ash::Device) {
         if let Some(mtp) = self.mtp {
             mtp.k_cache.destroy(device);

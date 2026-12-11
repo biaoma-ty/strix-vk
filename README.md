@@ -21,7 +21,10 @@ Dual-Path Vulkan Compute LLM Inference Engine written in **Rust + `ash` + GLSL 4
 * **Unified Dual-Path Serving Layer** (`src/serve/{engine,prefix_cache,http_server}.rs`, `shaders/conv_sync.comp`):
   * **Seamless Path A ↔ Path B Auto-Switching**: Single-user decode automatically runs on Path A static CB (**84–88 tok/s**); multi-user bursts (`active >= 2`) flush state to `PagedStatePool` via a single GPU CB (`vkCmdCopyBuffer` + `conv_sync.comp` in **~0.35 ms**) and transition transparently into Path B Continuous Batching, then recover right back to Path A when the burst drains.
   * **Hybrid Prefix State Cache (`PrefixStateCache`)**: LRU GPU snapshot pool (`32.2 MiB/entry`) for 30L DeltaNet states + 30L packed FP16 conv + 1L PLE conv combined with **zero-copy reference-counted 10L Paged QSA KV blocks** (`PAGE_SIZE = 16`, strictly CoW-safe). Lazy cache lookup before prefill eliminates multi-agent cold-start thundering herds.
-  * **OpenAI-Compatible HTTP/1.1 + SSE Server** (`strix-vk serve`): Lock-free multi-threaded HTTP frontend + dedicated single-threaded Vulkan GPU worker loop supporting `/v1/chat/completions` (exact Qwen4 ChatML + `<think>...</think>` → `reasoning_content` SSE streaming), `/v1/completions` (temperature/top-k/top-p sampling), `/v1/models`, `/v1/metrics`, `/health`, and CORS.
+  * **OpenAI + TOKENET-Native HTTP/1.1 + SSE Server** (`strix-vk serve`): Lock-free multi-threaded HTTP frontend + dedicated single-threaded Vulkan GPU worker loop supporting:
+    * `/v1/chat/completions` (official Qwen4 ChatML + `<think>...</think>` → `reasoning_content` SSE streaming + **native Qwen4 XML `<tools>` / `<tool_call>` → OpenAI `delta.tool_calls` & multi-turn `tool` results** + `chat_template_kwargs` + standard `timings: { prompt_ms, predicted_ms }`),
+    * `/v1/completions` (temperature/top-k/top-p sampling), `/v1/models` (rich model metadata), `/v1/metrics`, `/health`, CORS,
+    * **TOKENET / `kairo` Layer 1 Self-Describing Discovery**: `GET /.well-known/tokenet-engine.json` (`/.well-known/llm-engine.json`), `GET /v1/warm-models` (resident UMA VRAM bytes), and `X-Tokenet-Engine*` / `Server` response headers — zero-config `confidence: "high"` auto-discovery even on non-default ports.
 * **Phase 4B Lossless Speculative Decoding & Path B GPU Gumbel-Max Sampling** (`src/model/mtp.rs`, 6 new SPIR-V 1.6 shaders):
   * **Native `blk.40` Qwen4 MTP** (`0.45 GiB` UMA + `4.0 MiB` 1L KV): Exact `qwen4exp` `[enorm(e); hnorm(h)_c] → eh_proj → hc_attn → QSA → hc_ffn → 256-Expert MoE → nextn.hc_head → output.weight` achieving **83%–94% Top-1 draft acceptance** at `k = 1`, fused with state commit inside a **single Vulkan Command Buffer** (`commit_and_optional_mtp`) to eliminate WDDM submit/fence stalls.
   * **Neural-Gated Hybrid Prompt Lookup (`--speculative hybrid --mtp-draft 1`)**: Zero-overhead reverse n-gram (`n = 6..3`) lookup gated against `blk.40`'s cached `d1` (auto-accepting `n >= 5` verbatim streaks and requiring `pl[0] == d1` on shorter `3/4`-grams), eliminating false-positive trigram hijacks on prose/code while unlocking `k = 4` bursts on verbatim code/struct editing.
@@ -45,6 +48,7 @@ Measured on AMD Ryzen AI Max+ 395 / Radeon 8060S (`Qwen4-35B-A3B`, `BF16-SR`, `-
 
 * **Path B Mixed-Batch GPU Gumbel-Max Sampling (`B = 8` identical prompt)**: Slots `0..3` (`temp = 0.0`) are **100% identical** while Slots `4..7` (`temp = 0.85`) generate **4/4 unique, coherent stories** in the exact same GPU batch.
 * **Live `strix-vk serve --speculative hybrid --mtp-draft 1` HTTP/SSE Validation**: `14/14` HTTP 200 across solo prose, verbatim SSE streaming, 8-client mixed greedy+stochastic concurrent batch (`4/4` unique `temp=0.85` HTTP completions), and post-burst solo recovery; live `/v1/metrics` reported **`path_a_tok_s = 107.4 tok/s` GPU**, `prefix_cache_hits = 2` (`0.47 ms/restore`), `free_slots = 64/64`.
+* **TOKENET / `kairo` Native Auto-Discovery & Multi-Turn Parallel Tool Calling**: Verified directly via `tokenet-edge/agent.mjs --engines-json` (`detectionSource: "well-known"`, `confidence: "high"`, `loadedModelsCount: 1`, exact UMA `vramUsedBytes`, seamless multi-engine coexistence alongside Ollama) and live 2-turn SSE parallel tool calling (`get_weather` + `multiply` -> `finish_reason: "tool_calls"` -> `role: "tool"` results with **384/540 prefix-cached tokens** and `2.9×` Turn-2 TTFT speedup).
 
 ## Phase 4A Serving, Auto-Switching & Prefix State Cache Results
 
@@ -113,8 +117,8 @@ cargo build --release
 # Point STRIX_MODEL to your local Qwen4-35B-A3B GGUF (or pass `--model <path>` on each command)
 $env:STRIX_MODEL = "path\to\qwen4-35b-a3b-q4_k_m.gguf"
 
-# Phase 4: Start OpenAI-Compatible Dual-Path HTTP/1.1 + SSE Server (Hybrid Speculative Decoding enabled by default!)
-.\target\release\strix-vk.exe serve --host 127.0.0.1 --port 8080 --max-slots 128 --max-ctx 2048 --prefix-cache-slots 32 --speculative hybrid --mtp-draft 1 --deltanet bf16-sr --output-q4 --ple-ram
+# Phase 4: Start OpenAI + TOKENET-Native Dual-Path HTTP/1.1 + SSE Server (Hybrid Speculative + Native Tool Calling)
+.\target\release\strix-vk.exe serve --host 127.0.0.1 --port 8080 --max-slots 64 --max-ctx 4096 --prefix-cache-slots 32 --speculative hybrid --mtp-draft 1 --deltanet bf16-sr --output-q4 --ple-ram
 
 # Phase 4B: Speculative Decoding Suite (MTP k=1/2, Prompt Lookup, Neural-Gated Hybrid) + Path B Gumbel-Max Verification
 .\target\release\strix-vk.exe bench-spec --max-tokens 96 --deltanet bf16-sr --output-q4 --ple-ram

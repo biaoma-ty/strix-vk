@@ -968,6 +968,17 @@ impl Qwen4Engine {
         Ok(engine)
     }
 
+    pub fn uma_bytes(&self) -> u64 {
+        self.arena.total_used
+            + self.state.deltanet_states.size
+            + self.state.deltanet_conv.size
+            + self.state.ple_conv_hist.size
+            + self.state.qsa_k_cache.size
+            + self.state.qsa_v_cache.size
+            + self.scratch.buf.size
+            + self.scratch.logits_buf.size
+    }
+
     pub fn reset_state(&mut self) {
         self.state.deltanet_states.as_bytes_mut().fill(0);
         self.state.deltanet_conv.as_bytes_mut().fill(0);

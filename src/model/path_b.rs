@@ -2125,6 +2125,17 @@ impl PathBEngine {
         u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
     }
 
+    pub fn uma_bytes(&self) -> u64 {
+        let mut sum = self.scratch.buf.size;
+        for b in &self.pool.dn_states { sum += b.size; }
+        for b in &self.pool.dn_convs { sum += b.size; }
+        sum += self.pool.ple_conv.size;
+        for b in &self.pool.qsa_k { sum += b.size; }
+        for b in &self.pool.qsa_v { sum += b.size; }
+        sum += self.pool.block_table.size;
+        sum
+    }
+
     pub fn destroy(self, device: &ash::Device) {
         self.pool.destroy(device);
         self.scratch.buf.destroy(device);

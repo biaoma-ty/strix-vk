@@ -291,6 +291,36 @@ impl GgufFile {
             .ok_or_else(|| anyhow!("Missing GGUF metadata key '{key}'"))
     }
 
+    pub fn file_size_bytes(&self) -> u64 {
+        self.mmap.len() as u64
+    }
+
+    pub fn quantization_label(&self) -> String {
+        let ftype = self
+            .meta("general.file_type")
+            .and_then(|v| v.as_u32())
+            .unwrap_or(15);
+        match ftype {
+            0 => "F32",
+            1 => "F16",
+            2 => "Q4_0",
+            3 => "Q4_1",
+            7 => "Q8_0",
+            10 => "Q2_K",
+            11 => "Q3_K_S",
+            12 => "Q3_K_M",
+            13 => "Q3_K_L",
+            14 => "Q4_K_S",
+            15 => "Q4_K_M",
+            16 => "Q5_K_S",
+            17 => "Q5_K_M",
+            18 => "Q6_K",
+            32 => "BF16",
+            _ => "Q4_K_M",
+        }
+        .to_string()
+    }
+
     pub fn tensor_info(&self, name: &str) -> Result<&TensorInfo> {
         self.tensors
             .get(name)

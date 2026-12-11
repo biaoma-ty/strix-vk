@@ -147,9 +147,9 @@ enum Cmd {
         host: String,
         #[arg(long, default_value_t = 8080)]
         port: u16,
-        #[arg(long, default_value_t = 128)]
+        #[arg(long, default_value_t = 64)]
         max_slots: usize,
-        #[arg(long, default_value_t = 2048)]
+        #[arg(long, default_value_t = 4096)]
         max_ctx: usize,
         #[arg(long, default_value_t = 32)]
         prefix_cache_slots: usize,
@@ -1012,12 +1012,12 @@ fn main() -> Result<()> {
                 sys_prompt.push_str(sys_base);
             }
             let msgs_q1 = vec![
-                ChatMessage { role: "system".into(), content: sys_prompt.clone(), reasoning: None },
-                ChatMessage { role: "user".into(), content: "What is the capital of France? Answer in one short sentence.".into(), reasoning: None },
+                ChatMessage::text("system", sys_prompt.clone()),
+                ChatMessage::text("user", "What is the capital of France? Answer in one short sentence."),
             ];
             let msgs_q2 = vec![
-                ChatMessage { role: "system".into(), content: sys_prompt.clone(), reasoning: None },
-                ChatMessage { role: "user".into(), content: "A train travels at 80 km/h for 2.5 hours. How many kilometers does it travel? Answer concisely.".into(), reasoning: None },
+                ChatMessage::text("system", sys_prompt.clone()),
+                ChatMessage::text("user", "A train travels at 80 km/h for 2.5 hours. How many kilometers does it travel? Answer concisely."),
             ];
             let (q1_toks, q1_sys_end) = dual.path_a.tokenizer.encode_chat(&msgs_q1, false);
             let (q2_toks, q2_sys_end) = dual.path_a.tokenizer.encode_chat(&msgs_q2, false);
@@ -1096,8 +1096,8 @@ fn main() -> Result<()> {
             let a0_steps = dual.metrics.path_a_tokens;
             let a0_ms = dual.metrics.path_a_gpu_ms;
             let solo_msgs = vec![
-                ChatMessage { role: "system".into(), content: sys_prompt.clone(), reasoning: None },
-                ChatMessage { role: "user".into(), content: "Explain why Wave32 matters on AMD RDNA 3.5 in two sentences.".into(), reasoning: None },
+                ChatMessage::text("system", sys_prompt.clone()),
+                ChatMessage::text("user", "Explain why Wave32 matters on AMD RDNA 3.5 in two sentences."),
             ];
             let (solo_toks, solo_sys) = dual.path_a.tokenizer.encode_chat(&solo_msgs, false);
             dual.submit(IncomingRequest {
@@ -1139,8 +1139,8 @@ fn main() -> Result<()> {
             for i in 0..burst_size {
                 let q = format!("Agent #{}: {}", i + 1, agent_tasks[i % agent_tasks.len()]);
                 let msgs = vec![
-                    ChatMessage { role: "system".into(), content: sys_prompt.clone(), reasoning: None },
-                    ChatMessage { role: "user".into(), content: q, reasoning: None },
+                    ChatMessage::text("system", sys_prompt.clone()),
+                    ChatMessage::text("user", q),
                 ];
                 let (toks, sys_end) = dual.path_a.tokenizer.encode_chat(&msgs, false);
                 dual.submit(IncomingRequest {
@@ -1178,8 +1178,8 @@ fn main() -> Result<()> {
             let a1_toks = dual.metrics.path_a_tokens;
             let a1_ms = dual.metrics.path_a_gpu_ms;
             let solo2_msgs = vec![
-                ChatMessage { role: "system".into(), content: sys_prompt, reasoning: None },
-                ChatMessage { role: "user".into(), content: "List 5 European countries and their capitals.".into(), reasoning: None },
+                ChatMessage::text("system", sys_prompt),
+                ChatMessage::text("user", "List 5 European countries and their capitals."),
             ];
             let (solo2_toks, solo2_sys) = dual.path_a.tokenizer.encode_chat(&solo2_msgs, false);
             dual.submit(IncomingRequest {
@@ -1292,11 +1292,7 @@ fn main() -> Result<()> {
                 "}\n```"
             );
             let (verbatim_ids, _) = engine.tokenizer.encode_chat(
-                &[model::tokenizer::ChatMessage {
-                    role: "user".to_string(),
-                    content: verbatim_msg.to_string(),
-                    reasoning: None,
-                }],
+                &[ChatMessage::text("user", verbatim_msg)],
                 false,
             );
             let workloads: Vec<(&str, Vec<u32>)> = vec![

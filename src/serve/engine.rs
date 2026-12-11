@@ -247,6 +247,13 @@ impl DualPathEngine {
         Arc::clone(&self.shared_metrics)
     }
 
+    pub fn total_uma_bytes(&self) -> u64 {
+        self.path_a.uma_bytes()
+            + self.path_b.uma_bytes()
+            + self.prefix_cache.total_bytes
+            + self.spec.as_ref().map(|s| s.uma_bytes()).unwrap_or(0)
+    }
+
     pub fn submit(&mut self, req: IncomingRequest) -> u64 {
         let id = self.next_req_id;
         self.next_req_id += 1;
