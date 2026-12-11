@@ -6,7 +6,7 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 
-// Path B 256+1 Expert Grouped Down FP16 WMMA -> FP16 Output (halves moe_out DRAM bandwidth!)
+// Path B Pipelined 128-Thread (11.5 KiB LDS -> 2+ WGs/CU!) Grouped Down FP16 WMMA -> FP16 Output!
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 struct MGroupDesc {
@@ -28,7 +28,7 @@ layout(push_constant) uniform PushConstants {
     uint64_t down_sh_q_bda;
     uint64_t down_sh_s_bda;
     uint64_t mid_f16_bda;
-    uint64_t out_f16_bda;   // [B*9, 2048] FP16 (2x less DRAM write + combine read!)
+    uint64_t out_f16_bda;
     uint64_t m_groups_bda;
     uint n;
     uint k;
@@ -67,6 +67,7 @@ void main() {
 
     uint a_row = tid >> 2;
     uint a_col = tid & 3u;
+    bool a_valid = (a_row < desc.token_count);
     uint x_row_u4 = (desc.token_start + a_row) * k_u4_stride;
 
     uint b_row    = tid >> 1;
@@ -84,18 +85,24 @@ void main() {
     uint b_sg_row = sg * 16u;
     uint sb_off   = b_row * 5u + b_half * 2u;
 
+    uvec4 cur_a = (a_valid && num_k_tiles > 0u) ? xbuf.data[x_row_u4 + a_col] : uvec4(0u);
+    uint r0 = w_base_t * 16u + b_r_in_t;
+    uvec2 cur_q = quants.data[r0 * 2u + b_half];
+    float cur_s = float(scales.data[r0]);
+
     for (uint kt = 0u; kt < num_k_tiles; kt++) {
-        smem_A[a_row * 5u + a_col] = (a_row < desc.token_count)
-            ? xbuf.data[x_row_u4 + kt * 4u + a_col]
-            : uvec4(0u);
-
-        uint row_idx = (w_base_t + kt) * 16u + b_r_in_t;
-        uvec2 q2 = quants.data[row_idx * 2u + b_half];
-        float sc = float(scales.data[row_idx]);
-        smem_B[sb_off + 0u] = unpack_8_nibbles_to_f16x8(q2.x, sc);
-        smem_B[sb_off + 1u] = unpack_8_nibbles_to_f16x8(q2.y, sc);
-
+        smem_A[a_row * 5u + a_col] = cur_a;
+        smem_B[sb_off + 0u] = unpack_8_nibbles_to_f16x8(cur_q.x, cur_s);
+        smem_B[sb_off + 1u] = unpack_8_nibbles_to_f16x8(cur_q.y, cur_s);
         barrier();
+
+        uint kt_next = kt + 1u;
+        if (kt_next < num_k_tiles) {
+            if (a_valid) cur_a = xbuf.data[x_row_u4 + kt_next * 4u + a_col];
+            uint rn = (w_base_t + kt_next) * 16u + b_r_in_t;
+            cur_q = quants.data[rn * 2u + b_half];
+            cur_s = float(scales.data[rn]);
+        }
 
         coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA0;
         coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB;
@@ -117,7 +124,6 @@ void main() {
             coopMatLoad(matA1, smem_A, 16u * 5u + 2u,  5u, gl_CooperativeMatrixLayoutRowMajor);
             acc1 = coopMatMulAdd(matA1, matB, acc1);
         }
-
         barrier();
     }
 

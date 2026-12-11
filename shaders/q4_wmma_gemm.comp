@@ -189,23 +189,40 @@ void main() {
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc1 =
         coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
 
-    for (uint kt = 0u; kt < num_k_tiles; kt++) {
-        // 1. Load smem_A (1 uvec4/thread!)
-        if (!small_bm || a_row < 32u) {
-            smem_A[a_row * 5u + a_col] = a_valid ? xbuf.data[x_off + kt * 4u + a_col] : uvec4(0u);
-        }
+    // Register-pipelined DRAM prefetch: overlap next K-tile's DRAM reads behind WMMA tensor-core compute!
+    uvec4 cur_a = uvec4(0u);
+    if ((!small_bm || a_row < 32u) && a_valid && num_k_tiles > 0u) {
+        cur_a = xbuf.data[x_off + a_col];
+    }
+    uint cur_qw = 0u;
+    float cur_sc = 0.0;
+    if (b_valid && num_k_tiles > 0u) {
+        uint row_idx0 = w_base_t * 16u + b_r_in_t;
+        cur_qw = quants.data[row_idx0 * 4u + b_word];
+        cur_sc = float(scales.data[row_idx0]);
+    }
 
-        // 2. Load & unpack smem_B (ONLY 8 nibbles/thread -> 2x faster dequant!)
-        if (b_valid) {
-            uint row_idx = (w_base_t + kt) * 16u + b_r_in_t;
-            uint qw = quants.data[row_idx * 4u + b_word];
-            float sc = float(scales.data[row_idx]);
-            smem_B[b_row * 5u + b_word] = unpack_8_nibbles_to_f16x8(qw, sc);
-        } else {
-            smem_B[b_row * 5u + b_word] = uvec4(0u);
+    for (uint kt = 0u; kt < num_k_tiles; kt++) {
+        // 1. Store already-fetched tile into LDS (unpack 8 nibbles -> FP16)
+        if (!small_bm || a_row < 32u) {
+            smem_A[a_row * 5u + a_col] = cur_a;
         }
+        smem_B[b_row * 5u + b_word] = b_valid ? unpack_8_nibbles_to_f16x8(cur_qw, cur_sc) : uvec4(0u);
 
         barrier();
+
+        // 2. Issue next K-tile's DRAM loads BEFORE WMMA so LPDDR5X latency hides behind matrix cores!
+        uint kt_next = kt + 1u;
+        if (kt_next < num_k_tiles) {
+            if ((!small_bm || a_row < 32u) && a_valid) {
+                cur_a = xbuf.data[x_off + kt_next * 4u + a_col];
+            }
+            if (b_valid) {
+                uint row_idx_n = (w_base_t + kt_next) * 16u + b_r_in_t;
+                cur_qw = quants.data[row_idx_n * 4u + b_word];
+                cur_sc = float(scales.data[row_idx_n]);
+            }
+        }
 
         coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA;
         coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB;

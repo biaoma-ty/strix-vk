@@ -114,7 +114,7 @@ void main() {
         for (uint i = tid; i < 2048u; i += 256u) {
             norm_out.data[tbase + i] = gated.data[tbase + i] * inv_g * nc.data[wbase + i];
         }
-    } else {
+    } else if (pc.mode == 1u) {
         uint ch = gl_WorkGroupID.x * 256u + tid;
         uint slot = U32Buf(pc.norm_k_bda).data[tok];
         uint tidx = tok * 8192u + ch;
@@ -154,5 +154,69 @@ void main() {
         hist.data[hbase + 8u] = x;
 
         res_hc.data[tidx] += gated.data[tidx] + silu(acc);
+    } else {
+        // mode 2: M=2 Batched Speculative PLE Conv1D | dispatch (32, B, 1)
+        // Commits step 0 into hist[slot] and stages step 1 into hist_opt[seq] (norm_q_bda)!
+        uint seq  = gl_WorkGroupID.y;
+        uint tok0 = seq * 2u;
+        uint tok1 = tok0 + 1u;
+        uint ch   = gl_WorkGroupID.x * 256u + tid;
+        uint slot = U32Buf(pc.norm_k_bda).data[tok0];
+
+        F32Buf res_hc   = F32Buf(pc.res_hc_bda);
+        F16Buf conv_w   = F16Buf(pc.key_bda);
+        F32Buf hist     = F32Buf(pc.value_bda);
+        F32Buf hist_opt = F32Buf(pc.norm_q_bda);
+        F32Buf gated    = F32Buf(pc.gated_bda);
+        F32Buf cur_n    = F32Buf(pc.norm_out_bda);
+
+        uint hbase = (slot * 8192u + ch) * 9u;
+        uint obase = (seq  * 8192u + ch) * 9u;
+        float h0 = hist.data[hbase + 0u];
+        float h1 = hist.data[hbase + 1u];
+        float h2 = hist.data[hbase + 2u];
+        float h3 = hist.data[hbase + 3u];
+        float h4 = hist.data[hbase + 4u];
+        float h5 = hist.data[hbase + 5u];
+        float h6 = hist.data[hbase + 6u];
+        float h7 = hist.data[hbase + 7u];
+        float h8 = hist.data[hbase + 8u];
+
+        uint tidx0 = tok0 * 8192u + ch;
+        uint tidx1 = tok1 * 8192u + ch;
+        float x0 = cur_n.data[tidx0];
+        float x1 = cur_n.data[tidx1];
+
+        uint wbase = ch * 4u;
+        float w0 = float(conv_w.data[wbase + 0u]);
+        float w1 = float(conv_w.data[wbase + 1u]);
+        float w2 = float(conv_w.data[wbase + 2u]);
+        float w3 = float(conv_w.data[wbase + 3u]);
+
+        float acc0 = w0 * h0 + w1 * h3 + w2 * h6 + w3 * x0;
+        float acc1 = w0 * h1 + w1 * h4 + w2 * h7 + w3 * x1;
+
+        hist.data[hbase + 0u] = h1;
+        hist.data[hbase + 1u] = h2;
+        hist.data[hbase + 2u] = h3;
+        hist.data[hbase + 3u] = h4;
+        hist.data[hbase + 4u] = h5;
+        hist.data[hbase + 5u] = h6;
+        hist.data[hbase + 6u] = h7;
+        hist.data[hbase + 7u] = h8;
+        hist.data[hbase + 8u] = x0;
+
+        hist_opt.data[obase + 0u] = h2;
+        hist_opt.data[obase + 1u] = h3;
+        hist_opt.data[obase + 2u] = h4;
+        hist_opt.data[obase + 3u] = h5;
+        hist_opt.data[obase + 4u] = h6;
+        hist_opt.data[obase + 5u] = h7;
+        hist_opt.data[obase + 6u] = h8;
+        hist_opt.data[obase + 7u] = x0;
+        hist_opt.data[obase + 8u] = x1;
+
+        res_hc.data[tidx0] += gated.data[tidx0] + silu(acc0);
+        res_hc.data[tidx1] += gated.data[tidx1] + silu(acc1);
     }
 }

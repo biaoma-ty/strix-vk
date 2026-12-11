@@ -16,19 +16,21 @@ layout(buffer_reference, std430, buffer_reference_align = 8)  buffer Uvec2Buf   
 layout(buffer_reference, std430, buffer_reference_align = 4)  readonly buffer U32Buf  { uint data[]; };
 
 layout(push_constant) uniform PushConstants {
-    uint64_t qkvz_ba_bda;   // [B, 12352] F32
+    uint64_t qkvz_ba_bda;   // [B or 2*B, 12352] F32
     uint64_t conv_w_bda;    // [4, 8192] F32 (1 vec4/ch)
     uint64_t conv_hist_bda; // [max_slots, 8192] uvec2 (packed [h0,h1], [h2,0] FP16!)
-    uint64_t conv_out_bda;  // [B, 8192] F32
+    uint64_t conv_out_bda;  // [B or 2*B, 8192] F32
     uint64_t dt_bias_bda;   // [32] F32
     uint64_t ssm_a_bda;     // [32] F32
-    uint64_t gate_out_bda;  // [B, 64] F32
-    uint64_t slot_ids_bda;  // [B] u32
+    uint64_t gate_out_bda;  // [B or 2*B, 64] F32
+    uint64_t slot_ids_bda;  // [B or 2*B] u32
+    uint64_t conv_opt_bda;  // 0 = normal 1-tok/seq; != 0 = M=2 spec staging [max_spec_b, 8192] uvec2!
     float eps;
     uint _pad;
 } pc;
 
 shared float smem_ss[4];
+shared float smem_ss1[4];
 
 float silu(float x) { return x / (1.0 + exp(-x)); }
 float sigmoid(float x) { return 1.0 / (1.0 + exp(-x)); }
@@ -36,12 +38,9 @@ float softplus(float x) { return (x > 20.0) ? x : log(1.0 + exp(x)); }
 
 void main() {
     uint head = gl_WorkGroupID.x;
-    uint tok  = gl_WorkGroupID.y;
     uint tid  = gl_LocalInvocationID.x;
     uint sg   = gl_SubgroupID;
     uint lane = gl_SubgroupInvocationID;
-
-    uint slot = U32Buf(pc.slot_ids_bda).data[tok];
 
     F32Buf   qkvz = F32Buf(pc.qkvz_ba_bda);
     Vec4Buf  cw   = Vec4Buf(pc.conv_w_bda);
@@ -49,6 +48,68 @@ void main() {
     F32Buf   outb = F32Buf(pc.conv_out_bda);
 
     uint ch = head * 128u + tid;
+
+    if (pc.conv_opt_bda != 0ul) {
+        // M=2 Batched Speculative Conv1D: dispatch (64, B, 1) — reads hist & weights ONCE!
+        // Commits step 0 to conv_hist_bda[slot] and stages step 1 into conv_opt_bda[seq]!
+        uint seq  = gl_WorkGroupID.y;
+        uint tok0 = seq * 2u;
+        uint tok1 = tok0 + 1u;
+        uint slot = U32Buf(pc.slot_ids_bda).data[tok0];
+        uint hidx = slot * 8192u + ch;
+
+        uvec2 hraw = hist.data[hidx];
+        vec2 h01 = unpackHalf2x16(hraw.x);
+        vec2 h2p = unpackHalf2x16(hraw.y);
+        float x0 = qkvz.data[tok0 * 12352u + ch];
+        float x1 = qkvz.data[tok1 * 12352u + ch];
+        vec4  w  = cw.data[ch];
+
+        float acc0 = dot(w, vec4(h01.x, h01.y, h2p.x, x0));
+        uint  p0_hi = packHalf2x16(vec2(x0, 0.0));
+        float x0_q  = unpackHalf2x16(p0_hi).x;
+        float acc1 = dot(w, vec4(h01.y, h2p.x, x0_q, x1));
+
+        hist.data[hidx] = uvec2(packHalf2x16(vec2(h01.y, h2p.x)), p0_hi);
+        Uvec2Buf(pc.conv_opt_bda).data[seq * 8192u + ch] = uvec2(packHalf2x16(vec2(h2p.x, x0_q)), packHalf2x16(vec2(x1, 0.0)));
+
+        float y0 = silu(acc0);
+        float y1 = silu(acc1);
+
+        if (head < 32u) {
+            float sg_ss0 = subgroupAdd(y0 * y0);
+            float sg_ss1 = subgroupAdd(y1 * y1);
+            if (lane == 0u) {
+                smem_ss[sg]  = sg_ss0;
+                smem_ss1[sg] = sg_ss1;
+            }
+            barrier();
+            y0 *= inversesqrt(smem_ss[0]  + smem_ss[1]  + smem_ss[2]  + smem_ss[3]  + pc.eps);
+            y1 *= inversesqrt(smem_ss1[0] + smem_ss1[1] + smem_ss1[2] + smem_ss1[3] + pc.eps);
+        } else if (tid == 0u) {
+            uint h = head - 32u;
+            float dtb = F32Buf(pc.dt_bias_bda).data[h];
+            float sa  = F32Buf(pc.ssm_a_bda).data[h];
+            F32Buf gout = F32Buf(pc.gate_out_bda);
+
+            float beta0  = sigmoid(qkvz.data[tok0 * 12352u + 12288u + h]);
+            float a_raw0 = qkvz.data[tok0 * 12352u + 12288u + 32u + h];
+            gout.data[tok0 * 64u + h * 2u + 0u] = exp(softplus(a_raw0 + dtb) * sa);
+            gout.data[tok0 * 64u + h * 2u + 1u] = beta0;
+
+            float beta1  = sigmoid(qkvz.data[tok1 * 12352u + 12288u + h]);
+            float a_raw1 = qkvz.data[tok1 * 12352u + 12288u + 32u + h];
+            gout.data[tok1 * 64u + h * 2u + 0u] = exp(softplus(a_raw1 + dtb) * sa);
+            gout.data[tok1 * 64u + h * 2u + 1u] = beta1;
+        }
+
+        outb.data[tok0 * 8192u + ch] = y0;
+        outb.data[tok1 * 8192u + ch] = y1;
+        return;
+    }
+
+    uint tok  = gl_WorkGroupID.y;
+    uint slot = U32Buf(pc.slot_ids_bda).data[tok];
     uint qkvz_base = tok * 12352u;
     uint hidx = slot * 8192u + ch;
 

@@ -15,6 +15,7 @@ layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer Vec4Buf  { vec4 data[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer Uvec4Buf { uvec4 data[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4)  buffer F32Buf   { float data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  readonly buffer U32Buf { uint data[]; };
 
 layout(push_constant) uniform PushConstants {
     uint64_t s_src_bda;
@@ -23,6 +24,7 @@ layout(push_constant) uniform PushConstants {
     uint64_t qkvz_bda;     // [M, 12352] F32 (z at +8192)
     uint64_t ssm_norm_bda; // [128] F32
     uint64_t out_bda;      // [M, 4096] F32 (or 0 on commit_only!)
+    uint64_t meta_bda;     // optional SpecMeta[16] u32: [0]=pos0, [5]=n_acc (when out_bda==0 -> conditional partial!)
     uint m;                // 1..5
     uint pos0;
     uint dn_mode;          // 0=FP32, 1=FP16, 2=BF16-RTN, 3=BF16-SR
@@ -92,6 +94,13 @@ void main() {
     F32Buf  vbuf  = F32Buf(pc.conv_out_bda);
     F32Buf  gbuf  = F32Buf(pc.conv_out_bda + 40960ul * 4ul);
     bool write_o  = (pc.out_bda != 0ul);
+    uint eff_pos0 = (pc.meta_bda != 0ul) ? U32Buf(pc.meta_bda).data[0] : pc.pos0;
+    uint eff_m    = pc.m;
+    if (!write_o && pc.meta_bda != 0ul) {
+        uint n_acc = U32Buf(pc.meta_bda).data[5];
+        if (n_acc >= pc.m) return;
+        eff_m = n_acc;
+    }
 
     if (pc.dn_mode == 0u) {
         Vec4Buf s_src = Vec4Buf(pc.s_src_bda);
@@ -100,7 +109,7 @@ void main() {
         vec4 s[8];
         for (uint r = 0u; r < 8u; r++) s[r] = s_src.data[head_off + (row_start + r) * 32u + lane];
 
-        for (uint t = 0u; t < pc.m; t++) {
+        for (uint t = 0u; t < eff_m; t++) {
             float alpha = gbuf.data[t * 64u + head * 2u + 0u];
             float beta  = gbuf.data[t * 64u + head * 2u + 1u];
             uint cv4 = t * 2048u;
@@ -161,18 +170,18 @@ void main() {
                 } \
                 if (pc.dn_mode == 1u) { \
                     PK = uvec4(packHalf2x16(SL.xy), packHalf2x16(SL.zw), packHalf2x16(SH.xy), packHalf2x16(SH.zw)); \
-                    if (t + 1u < pc.m) { SL = vec4(unpackHalf2x16(PK.x), unpackHalf2x16(PK.y)); SH = vec4(unpackHalf2x16(PK.z), unpackHalf2x16(PK.w)); } \
+                    if (t + 1u < eff_m) { SL = vec4(unpackHalf2x16(PK.x), unpackHalf2x16(PK.y)); SH = vec4(unpackHalf2x16(PK.z), unpackHalf2x16(PK.w)); } \
                 } else if (pc.dn_mode == 2u) { \
                     PK = uvec4(pack_bf16_rtn_x4(SL), pack_bf16_rtn_x4(SH)); \
-                    if (t + 1u < pc.m) { SL = unpack_bf16_x4(PK.xy); SH = unpack_bf16_x4(PK.zw); } \
+                    if (t + 1u < eff_m) { SL = unpack_bf16_x4(PK.xy); SH = unpack_bf16_x4(PK.zw); } \
                 } else { \
                     uint sd = seed_base ^ (J * 257u); \
                     PK = uvec4(pack_bf16_sr_x4(SL, sd), pack_bf16_sr_x4(SH, sd ^ 0x517CC1B7u)); \
-                    if (t + 1u < pc.m) { SL = unpack_bf16_x4(PK.xy); SH = unpack_bf16_x4(PK.zw); } \
+                    if (t + 1u < eff_m) { SL = unpack_bf16_x4(PK.xy); SH = unpack_bf16_x4(PK.zw); } \
                 } \
             }
 
-        for (uint t = 0u; t < pc.m; t++) {
+        for (uint t = 0u; t < eff_m; t++) {
             float alpha = gbuf.data[t * 64u + head * 2u + 0u];
             float beta  = gbuf.data[t * 64u + head * 2u + 1u];
             uint cv4 = t * 2048u;
@@ -181,7 +190,7 @@ void main() {
             vec4 q_lo = qkbuf.data[qb + 0u]; vec4 q_hi = qkbuf.data[qb + 1u];
             vec4 k_lo = qkbuf.data[kb + 0u]; vec4 k_hi = qkbuf.data[kb + 1u];
             uint v_base = t * 8192u + 4096u + head * 128u;
-            uint step_seed = (pc.pos0 + t) + 1u;
+            uint step_seed = (eff_pos0 + t) + 1u;
             uint seed_base = ((step_seed ^ pc.layer_salt) * 2654435761u) ^ (head * 4099u) ^ (lane16 * 131u);
 
             ROLL_ROW(sl0, sh0, pk0, j0)

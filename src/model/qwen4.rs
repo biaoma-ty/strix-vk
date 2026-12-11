@@ -352,15 +352,30 @@ struct ScratchBuffers {
     out_id_off: u64,    // [1] u32
 }
 
+pub const KV_PAGE_SIZE_QSA: usize = 16;
+
+/// Bytes per 16-token QSA KV page (per K or V buffer, across both KV heads x 256 dims).
+/// - FP16: `16 * 2 * 256 * 2 = 16,384 B` (128-byte aligned)
+/// - INT8: `16 * 2 * 256 * 1` quants (`8,192 B`) + `16 * 2 * 4` F32 `amax` scales (`128 B`) = `8,320 B` (-49.2%!)
+#[inline]
+pub fn kv_page_bytes(kv_int8: bool) -> u64 {
+    if kv_int8 {
+        8320
+    } else {
+        16384
+    }
+}
+
 pub(crate) struct StateBuffers {
     pub(crate) deltanet_states: UmaBuffer,  // 30 layers x 524,288 x (2 or 4 bytes)
     pub(crate) deltanet_layer_stride: u64,
     pub(crate) deltanet_conv: UmaBuffer,    // 30 layers x 3 x 8192 x 4 bytes
     pub(crate) ple_conv_hist: UmaBuffer,    // 9 x 8192 x 4 bytes
-    pub(crate) qsa_k_cache: UmaBuffer,      // 10 layers x max_ctx x 2 x 256 x 2 bytes (F16)
-    pub(crate) qsa_v_cache: UmaBuffer,      // 10 layers x max_ctx x 2 x 256 x 2 bytes (F16)
+    pub(crate) qsa_k_cache: UmaBuffer,      // 10 layers x ceil(max_ctx/16) pages (FP16 or INT8)
+    pub(crate) qsa_v_cache: UmaBuffer,      // 10 layers x ceil(max_ctx/16) pages (FP16 or INT8)
     pub(crate) qsa_layer_stride: u64,
     pub(crate) deltanet_mode: u32,          // 0=FP32, 1=FP16, 2=BF16-RTN, 3=BF16-SR
+    pub(crate) kv_int8: bool,               // true=symmetric per-head-token INT8 (8320 B/page), false=FP16 (16384 B/page)
 }
 
 /// Pre-recorded static Command Buffers for zero-overhead CPU submission on Windows WDDM!
@@ -600,6 +615,18 @@ impl Qwen4Engine {
         deltanet_mode: u32,
         output_q8: bool,
     ) -> Result<Self> {
+        Self::load_ext(ctx, alloc, gguf_path, max_ctx, deltanet_mode, output_q8, true)
+    }
+
+    pub fn load_ext<P: AsRef<Path>>(
+        ctx: &VkContext,
+        alloc: &UmaAllocator,
+        gguf_path: P,
+        max_ctx: usize,
+        deltanet_mode: u32,
+        output_q8: bool,
+        kv_int8: bool,
+    ) -> Result<Self> {
         let t0 = Instant::now();
         println!("Loading GGUF: {}", gguf_path.as_ref().display());
         let gguf = GgufFile::open(gguf_path)?;
@@ -652,7 +679,7 @@ impl Qwen4Engine {
         };
 
         println!(
-            "  Config: {} layers ({} DeltaNet + {} QSA), d={}, hc={}x, vocab={}, PLE@blk.{}, deltanet_mode={}, output_head={}",
+            "  Config: {} layers ({} DeltaNet + {} QSA), d={}, hc={}x, vocab={}, PLE@blk.{}, deltanet_mode={}, output_head={}, kv_cache={}",
             cfg.n_layers,
             cfg.is_recr.iter().filter(|&&b| b).count(),
             cfg.is_recr.iter().filter(|&&b| !b).count(),
@@ -666,7 +693,8 @@ impl Qwen4Engine {
                 2 => "BF16-RTN",
                 _ => "BF16-SR",
             },
-            if output_q8 { "Q8_T16x32" } else { "Q4_T16x32" }
+            if output_q8 { "Q8_T16x32" } else { "Q4_T16x32" },
+            if kv_int8 { "INT8" } else { "FP16" }
         );
 
         let tok_embd_info = gguf.tensor_info("token_embd.weight")?.clone();
@@ -901,7 +929,8 @@ impl Qwen4Engine {
         let mut ple_conv_hist = alloc.alloc_zero_copy(ctx, 9 * 8192 * 4)?;
         ple_conv_hist.as_bytes_mut().fill(0);
 
-        let qsa_layer_stride = (max_ctx as u64) * 2 * 256 * 2; // F16 KV per layer
+        let n_kv_pages = (max_ctx + KV_PAGE_SIZE_QSA - 1) / KV_PAGE_SIZE_QSA;
+        let qsa_layer_stride = (n_kv_pages as u64) * kv_page_bytes(kv_int8);
         let mut qsa_k_cache = alloc.alloc_zero_copy(ctx, qsa_idx as u64 * qsa_layer_stride)?;
         let mut qsa_v_cache = alloc.alloc_zero_copy(ctx, qsa_idx as u64 * qsa_layer_stride)?;
         qsa_k_cache.as_bytes_mut().fill(0);
@@ -916,6 +945,7 @@ impl Qwen4Engine {
             qsa_v_cache,
             qsa_layer_stride,
             deltanet_mode,
+            kv_int8,
         };
 
         // Create persistent command pool + 2 pre-recorded static Command Buffers!
@@ -1481,7 +1511,7 @@ impl Qwen4Engine {
                             mode: 0,
                             eps,
                             freq_base,
-                            _pad: 0,
+                            _pad: self.state.kv_int8 as u32,
                         };
                         dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipes.qsa_ops.pipeline);
                         dev.cmd_push_constants(cb, self.pipes.qsa_ops.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&pq0));
@@ -1501,7 +1531,7 @@ impl Qwen4Engine {
                             mode: 1,
                             eps,
                             freq_base,
-                            _pad: 0,
+                            _pad: self.state.kv_int8 as u32,
                         };
                         dev.cmd_push_constants(cb, self.pipes.qsa_ops.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&pq1));
                         dev.cmd_dispatch(cb, 16, 1, 1);

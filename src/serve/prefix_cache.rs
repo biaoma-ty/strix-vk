@@ -34,14 +34,15 @@ struct CacheEntry {
     hash: u64,
     snap_slot: usize,
     qsa_pages: Vec<u32>,
+    has_mtp_kv: bool,
     last_used_tick: u64,
     hit_count: u64,
 }
 
 /// Hybrid Prefix State Cache for Qwen4-35B-A3B:
 ///   - Stores GPU snapshots of 30L BF16/FP16/FP32 DeltaNet states + 30L packed FP16 conv + 1L PLE conv
-///     (~32.2 MiB per cached prefix entry in UMA, LRU evicted).
-///   - Shares 10L Paged QSA KV physical pages with ZERO copy via `PagedStatePool` refcounting!
+///     + last trunk `res_hc` (32 KiB for exact `blk.40` MTP boundary fixup) (~32.2 MiB/entry in UMA).
+///   - Shares 10L Paged QSA KV + 1L `blk.40` MTP KV physical pages with ZERO copy via refcounting!
 ///   - Aligned to `KV_PAGE_SIZE = 16` tokens so restored sequences NEVER mutate shared KV pages.
 pub struct PrefixStateCache {
     pub max_entries: usize,
@@ -50,6 +51,7 @@ pub struct PrefixStateCache {
     dn_states: Vec<UmaBuffer>, // 30 buffers x [max_entries, 32, 128, 128]
     dn_convs: Vec<UmaBuffer>,  // 30 buffers x [max_entries, 8192] uvec2
     ple_conv: UmaBuffer,       // 1 buffer   x [max_entries, 9, 8192] f32
+    last_res_hc: UmaBuffer,    // 1 buffer   x [max_entries, 8192] f32 (for blk.40 MTP boundary!)
     free_snap_slots: Vec<usize>,
     entries: Vec<Option<CacheEntry>>,
     index: HashMap<u64, Vec<usize>>,
@@ -91,6 +93,8 @@ impl PrefixStateCache {
         }
         let ple_conv = alloc.alloc_zero_copy(ctx, ple_bytes)?;
         total_bytes += ple_conv.size;
+        let last_res_hc = alloc.alloc_zero_copy(ctx, (cap as u64) * 8192 * 4)?;
+        total_bytes += last_res_hc.size;
 
         let free_snap_slots: Vec<usize> = (0..max_entries).rev().collect();
         let mut entries = Vec::with_capacity(max_entries);
@@ -115,6 +119,7 @@ impl PrefixStateCache {
             dn_states,
             dn_convs,
             ple_conv,
+            last_res_hc,
             free_snap_slots,
             entries,
             index: HashMap::new(),
@@ -277,6 +282,17 @@ impl PrefixStateCache {
                     size: ple_stride,
                 }],
             );
+            let hc_stride = 8192 * 4u64;
+            dev.cmd_copy_buffer(
+                cb,
+                pool.last_res_hc.buffer,
+                self.last_res_hc.buffer,
+                &[vk::BufferCopy {
+                    src_offset: src_s * hc_stride,
+                    dst_offset: dst_s * hc_stride,
+                    size: hc_stride,
+                }],
+            );
         })?;
 
         let h = hash_tokens(prefix_tokens);
@@ -285,6 +301,7 @@ impl PrefixStateCache {
             hash: h,
             snap_slot,
             qsa_pages,
+            has_mtp_kv: pool.mtp_k.is_some(),
             last_used_tick: self.tick,
             hit_count: 0,
         });
@@ -295,9 +312,10 @@ impl PrefixStateCache {
     }
 
     /// Restore a matched cached prefix into a freshly allocated `slot_id`:
-    ///   - Zero-copy attaches shared QSA KV physical pages into `slot_id`'s block_table.
-    ///   - Single GPU Command Buffer restores 30L DeltaNet + 30L Conv + 1L PLE Conv (~0.16 ms).
-    /// Returns `(restored_prefix_len, gpu_sec)`.
+    ///   - Zero-copy attaches shared QSA+MTP KV physical pages `[0..N-1)` and CoW-copies the last
+    ///     page (`N-1`, 352 KiB) into a private page so `blk.40` MTP boundary `P-1` can be updated safely!
+    ///   - Single GPU Command Buffer restores 30L DeltaNet + 30L Conv + 1L PLE Conv + `last_res_hc` (~0.16 ms).
+    /// Returns `(restored_prefix_len, gpu_sec, mtp_kv_ready)`.
     pub fn restore_to_slot(
         &mut self,
         entry_idx: usize,
@@ -305,26 +323,33 @@ impl PrefixStateCache {
         ctx: &VkContext,
         prof: &GpuProfiler,
         slot_id: u32,
-    ) -> Result<(usize, f64)> {
+    ) -> Result<(usize, f64, bool)> {
         self.tick += 1;
-        let (snap_slot, qsa_pages, plen) = {
+        let (snap_slot, qsa_pages, plen, has_mtp_kv) = {
             let entry = self.entries[entry_idx]
                 .as_mut()
                 .ok_or_else(|| anyhow!("Invalid PrefixStateCache entry {entry_idx}"))?;
             entry.last_used_tick = self.tick;
             entry.hit_count += 1;
-            (entry.snap_slot, entry.qsa_pages.clone(), entry.tokens.len())
+            (entry.snap_slot, entry.qsa_pages.clone(), entry.tokens.len(), entry.has_mtp_kv)
         };
 
-        // Zero-copy map shared QSA KV pages
-        pool.attach_shared_prefix_pages(slot_id, &qsa_pages)?;
+        // Zero-copy map shared QSA+MTP KV pages (with private 1-page CoW on last page if MTP active!)
+        let cow_pair = if has_mtp_kv {
+            pool.attach_shared_prefix_pages_cow_last(slot_id, &qsa_pages)?
+        } else {
+            pool.attach_shared_prefix_pages(slot_id, &qsa_pages)?;
+            None
+        };
 
-        // Restore 30L DeltaNet + 30L Conv + 1L PLE Conv via single GPU CB
+        // Restore 30L DeltaNet + 30L Conv + 1L PLE Conv + last_res_hc (+ optional 1-page CoW copy) via single GPU CB
         let src_s = snap_slot as u64;
         let dst_s = slot_id as u64;
         let dn_stride = self.dn_stride;
         let cv_stride = 8192 * 8u64;
         let ple_stride = 9 * 8192 * 4u64;
+        let hc_stride = 8192 * 4u64;
+        let page_bytes = crate::model::qwen4::kv_page_bytes(pool.kv_int8);
 
         let gpu_sec = prof.record_and_run_timed(ctx, |dev, cb| unsafe {
             for l in 0..self.n_dn_layers {
@@ -359,12 +384,37 @@ impl PrefixStateCache {
                     size: ple_stride,
                 }],
             );
+            dev.cmd_copy_buffer(
+                cb,
+                self.last_res_hc.buffer,
+                pool.last_res_hc.buffer,
+                &[vk::BufferCopy {
+                    src_offset: src_s * hc_stride,
+                    dst_offset: dst_s * hc_stride,
+                    size: hc_stride,
+                }],
+            );
+            if let Some((old_phys, new_phys)) = cow_pair {
+                let reg = [vk::BufferCopy {
+                    src_offset: (old_phys as u64) * page_bytes,
+                    dst_offset: (new_phys as u64) * page_bytes,
+                    size: page_bytes,
+                }];
+                for l in 0..pool.qsa_k.len() {
+                    dev.cmd_copy_buffer(cb, pool.qsa_k[l].buffer, pool.qsa_k[l].buffer, &reg);
+                    dev.cmd_copy_buffer(cb, pool.qsa_v[l].buffer, pool.qsa_v[l].buffer, &reg);
+                }
+                if let (Some(mk), Some(mv)) = (pool.mtp_k.as_ref(), pool.mtp_v.as_ref()) {
+                    dev.cmd_copy_buffer(cb, mk.buffer, mk.buffer, &reg);
+                    dev.cmd_copy_buffer(cb, mv.buffer, mv.buffer, &reg);
+                }
+            }
         })?;
 
         self.stats.hits += 1;
         self.stats.tokens_saved += plen as u64;
         self.stats.total_restore_ms += gpu_sec * 1e3;
-        Ok((plen, gpu_sec))
+        Ok((plen, gpu_sec, has_mtp_kv && cow_pair.is_some()))
     }
 
     pub fn record_miss(&mut self) {
@@ -389,5 +439,6 @@ impl PrefixStateCache {
             b.destroy(device);
         }
         self.ple_conv.destroy(device);
+        self.last_res_hc.destroy(device);
     }
 }

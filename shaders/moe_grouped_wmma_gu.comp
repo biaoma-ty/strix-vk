@@ -6,9 +6,9 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 
-// Path B Low-LDS (11.5 KiB!) Fused 256+1 Expert Grouped Interleaved Gate + Up + Register-SwiGLU WMMA!
-//   - Register-level coopmat element-wise SwiGLU eliminates smem_Cu (4 KiB saved -> 11.5 KiB total -> 2+ WGs/CU!)
-//   - Fast fma() Q4 nibble unpacking!
+// Path B Pipelined Low-LDS (11.5 KiB -> 2+ WGs/CU!) 128-Thread Fused Gate + Up + Register-SwiGLU WMMA!
+//   - 100% active Wave32s even when token_count <= 16 (no idle sg_m=1 waves!)
+//   - Register-pipelined DRAM prefetch: overlaps Up fetch behind Gate WMMA and next Gate+A fetch behind Up WMMA!
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 struct MGroupDesc {
@@ -73,8 +73,9 @@ void main() {
 
     uint a_row = tid >> 2;
     uint a_col = tid & 3u;
+    bool a_valid = (a_row < desc.token_count);
     uint tok_id = 0u;
-    if (a_row < desc.token_count) {
+    if (a_valid) {
         tok_id = is_shared
             ? ((desc.token_start - pc.batch * 8u) + a_row)
             : U32Buf(pc.sorted_tok_bda).data[desc.token_start + a_row];
@@ -102,17 +103,22 @@ void main() {
     uint b_sg_row = sg * 16u;
     uint sb_off   = b_row * 5u + b_half * 2u;
 
-    for (uint kt = 0u; kt < num_k_tiles; kt++) {
-        smem_A[a_row * 5u + a_col] = (a_row < desc.token_count)
-            ? xbuf.data[x_row_u4 + kt * 4u + a_col]
-            : uvec4(0u);
+    // Prefetch kt=0 A + Gate into VGPRs!
+    uvec4 cur_a = (a_valid && num_k_tiles > 0u) ? xbuf.data[x_row_u4 + a_col] : uvec4(0u);
+    uint g_idx0 = gate_base * 16u + b_r_in_t;
+    uvec2 cur_qg = quants.data[g_idx0 * 2u + b_half];
+    float cur_sg = float(scales.data[g_idx0]);
 
-        uint g_idx = (gate_base + kt) * 16u + b_r_in_t;
-        uvec2 qg = quants.data[g_idx * 2u + b_half];
-        float sg_v = float(scales.data[g_idx]);
-        smem_B[sb_off + 0u] = unpack_8_nibbles_to_f16x8(qg.x, sg_v);
-        smem_B[sb_off + 1u] = unpack_8_nibbles_to_f16x8(qg.y, sg_v);
+    for (uint kt = 0u; kt < num_k_tiles; kt++) {
+        smem_A[a_row * 5u + a_col] = cur_a;
+        smem_B[sb_off + 0u] = unpack_8_nibbles_to_f16x8(cur_qg.x, cur_sg);
+        smem_B[sb_off + 1u] = unpack_8_nibbles_to_f16x8(cur_qg.y, cur_sg);
         barrier();
+
+        // Overlap Up DRAM load behind Gate WMMA!
+        uint u_idx = (up_base + kt) * 16u + b_r_in_t;
+        uvec2 cur_qu = quants.data[u_idx * 2u + b_half];
+        float cur_su = float(scales.data[u_idx]);
 
         coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA0;
         coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA1;
@@ -135,12 +141,18 @@ void main() {
         }
         barrier();
 
-        uint u_idx = (up_base + kt) * 16u + b_r_in_t;
-        uvec2 qu = quants.data[u_idx * 2u + b_half];
-        float su_v = float(scales.data[u_idx]);
-        smem_B[sb_off + 0u] = unpack_8_nibbles_to_f16x8(qu.x, su_v);
-        smem_B[sb_off + 1u] = unpack_8_nibbles_to_f16x8(qu.y, su_v);
+        smem_B[sb_off + 0u] = unpack_8_nibbles_to_f16x8(cur_qu.x, cur_su);
+        smem_B[sb_off + 1u] = unpack_8_nibbles_to_f16x8(cur_qu.y, cur_su);
         barrier();
+
+        // Overlap next kt's A + Gate DRAM load behind Up WMMA!
+        uint kt_next = kt + 1u;
+        if (kt_next < num_k_tiles) {
+            if (a_valid) cur_a = xbuf.data[x_row_u4 + kt_next * 4u + a_col];
+            uint g_idx_n = (gate_base + kt_next) * 16u + b_r_in_t;
+            cur_qg = quants.data[g_idx_n * 2u + b_half];
+            cur_sg = float(scales.data[g_idx_n]);
+        }
 
         coopMatLoad(matB,  smem_B, b_sg_row * 5u + 0u, 5u, gl_CooperativeMatrixLayoutColumnMajor);
         coopMatLoad(matA0, smem_A, 0u,                 5u, gl_CooperativeMatrixLayoutRowMajor);
@@ -160,7 +172,7 @@ void main() {
         barrier();
     }
 
-    // In-register element-wise SwiGLU directly on coopmat accumulators! (Saves 4 KiB LDS!)
+    // In-register element-wise SwiGLU directly on coopmat accumulators!
     for (int i = 0; i < g_acc0.length(); i++) {
         float g = g_acc0[i];
         g_acc0[i] = (g / (1.0 + exp(-g))) * u_acc0[i];
