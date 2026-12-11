@@ -721,8 +721,8 @@ pub fn run_server(
     println!("  Endpoints     : POST /v1/chat/completions (stream: true|false)");
     println!("                  POST /v1/completions      (stream: true|false)");
     println!("                  GET  /v1/models | GET /v1/metrics | GET /health");
-    println!("  Auto-Routing  : 1 req -> Path A (~88 tok/s) | 2+ reqs -> Path B Continuous Batching");
-    println!("  Prefix Cache  : {} hybrid DeltaNet+QSA entries (aligned 16-tok pages)", engine.prefix_cache.max_entries);
+    println!("  Auto-Routing  : 1 req -> Path A (88–240+ tok/s) | 2+ reqs -> Path B Continuous Batching");
+    println!("  Speculative   : {} | Prefix Cache: {} hybrid DeltaNet+QSA entries", engine.metrics.spec_mode, engine.prefix_cache.max_entries);
     println!("  Press Ctrl+C to stop.");
 
     let drain_one = |engine: &mut DualPathEngine, sub: ServerSubmit| {

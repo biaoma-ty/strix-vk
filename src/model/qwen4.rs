@@ -171,15 +171,15 @@ struct ArgmaxPc {
 }
 
 /// Chunked zero-copy UMA arena respecting `maxBufferSize = 2.00 GiB`.
-struct WeightArena {
-    slabs: Vec<UmaBuffer>,
+pub(crate) struct WeightArena {
+    pub(crate) slabs: Vec<UmaBuffer>,
     slab_cap: u64,
     cur_off: u64,
-    total_used: u64,
+    pub(crate) total_used: u64,
 }
 
 impl WeightArena {
-    fn new(slab_cap: u64) -> Self {
+    pub(crate) fn new(slab_cap: u64) -> Self {
         Self {
             slabs: Vec::new(),
             slab_cap,
@@ -188,7 +188,7 @@ impl WeightArena {
         }
     }
 
-    fn alloc<'a>(
+    pub(crate) fn alloc<'a>(
         &'a mut self,
         ctx: &VkContext,
         alloc: &UmaAllocator,
@@ -216,7 +216,7 @@ impl WeightArena {
         Ok((bda, slice))
     }
 
-    fn destroy(self, device: &ash::Device) {
+    pub(crate) fn destroy(self, device: &ash::Device) {
         for s in self.slabs {
             s.destroy(device);
         }
@@ -390,7 +390,7 @@ pub struct Qwen4Engine {
     token_history: Vec<u32>,
 }
 
-fn upload_raw_f32(
+pub(crate) fn upload_raw_f32(
     gguf: &GgufFile,
     name: &str,
     ctx: &VkContext,
@@ -408,7 +408,7 @@ fn upload_raw_f32(
     Ok(bda)
 }
 
-fn upload_raw_f16(
+pub(crate) fn upload_raw_f16(
     gguf: &GgufFile,
     name: &str,
     ctx: &VkContext,
@@ -450,7 +450,7 @@ fn upload_raw_bytes(
     Ok(bda)
 }
 
-fn upload_qmat(
+pub(crate) fn upload_qmat(
     gguf: &GgufFile,
     name: &str,
     use_q8: bool,
@@ -503,7 +503,7 @@ fn upload_qmat(
 }
 
 /// Concatenate multiple 2D matrices sharing the same K (with each N divisible by 16) into ONE Q4_T16x32 QMat!
-fn upload_qmat_concat_q4(
+pub(crate) fn upload_qmat_concat_q4(
     gguf: &GgufFile,
     names: &[String],
     ctx: &VkContext,
@@ -565,7 +565,7 @@ fn upload_qmat_concat_q4(
 }
 
 /// Interleave two matching matrices (e.g. MoE `gate_exps` + `up_exps`) tile-by-tile in Q4_T16x32.
-fn upload_qmat_pair_interleaved_q4(
+pub(crate) fn upload_qmat_pair_interleaved_q4(
     gguf: &GgufFile,
     name_a: &str,
     name_b: &str,

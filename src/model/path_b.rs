@@ -44,6 +44,7 @@ struct WmmaGemmPc {
     x_f16_bda: u64,
     y_bda: u64,
     aux_bda: u64,
+    sample_bda: u64,
     m: u32,
     n: u32,
     k: u32,
@@ -523,6 +524,7 @@ struct PathBScratch {
     moe_out_f16_off: u64,
     lm_part_val_off: u64,
     lm_part_idx_off: u64,
+    sample_cfg_off: u64,
     out_ids_off: u64,
 }
 
@@ -632,6 +634,7 @@ impl PathBEngine {
         let moe_out_f16_off = reserve(b * 9 * 2048 * 2);
         let lm_part_val_off = reserve(b * num_lm_blocks * 4);
         let lm_part_idx_off = reserve(b * num_lm_blocks * 4);
+        let sample_cfg_off = reserve(b * 8);
         let out_ids_off = reserve(b * 4);
 
         let mut buf = alloc.alloc_zero_copy(ctx, cursor)?;
@@ -682,6 +685,7 @@ impl PathBEngine {
             moe_out_f16_off,
             lm_part_val_off,
             lm_part_idx_off,
+            sample_cfg_off,
             out_ids_off,
         };
 
@@ -789,6 +793,22 @@ impl PathBEngine {
         aux_bda: u64,
         epilogue: u32,
     ) {
+        self.dispatch_wmma_dense_ext(dev, cb, mat, m, x_f16_bda, y_bda, aux_bda, 0, epilogue);
+    }
+
+    #[inline]
+    fn dispatch_wmma_dense_ext(
+        &self,
+        dev: &ash::Device,
+        cb: vk::CommandBuffer,
+        mat: QMat,
+        m: u32,
+        x_f16_bda: u64,
+        y_bda: u64,
+        aux_bda: u64,
+        sample_bda: u64,
+        epilogue: u32,
+    ) {
         let pipe = if mat.is_q8 { &self.pipes.q8_wmma } else { &self.pipes.q4_wmma };
         let pc = WmmaGemmPc {
             quants_bda: mat.q_bda,
@@ -796,6 +816,7 @@ impl PathBEngine {
             x_f16_bda,
             y_bda,
             aux_bda,
+            sample_bda,
             m,
             n: mat.n,
             k: mat.k,
@@ -885,6 +906,7 @@ impl PathBEngine {
         cb: vk::CommandBuffer,
         b: u32,
         compute_logits: bool,
+        use_gumbel: bool,
         mut on_mark: impl FnMut(vk::CommandBuffer, &'static str),
     ) {
         let s = self.scratch.buf.bda;
@@ -1207,8 +1229,9 @@ impl PathBEngine {
                 self.record_hc_batch_mix(dev, cb, &engine.output_hc, b, eps, pending_combine);
                 on_mark(cb, "02_hc_mix");
 
-                // Fused LM-Head WMMA + Tile-Argmax (epilogue=2 -> eliminates 508 MiB logits tensor!)
-                self.dispatch_wmma_dense(
+                // Fused LM-Head WMMA + Tile-Argmax (+ optional per-seq GPU Gumbel-Max temperature sampling!)
+                let sample_bda = if use_gumbel { s + self.scratch.sample_cfg_off } else { 0 };
+                self.dispatch_wmma_dense_ext(
                     dev,
                     cb,
                     engine.output_head,
@@ -1216,6 +1239,7 @@ impl PathBEngine {
                     s + self.scratch.cur_f16_off,
                     s + self.scratch.lm_part_val_off,
                     s + self.scratch.lm_part_idx_off,
+                    sample_bda,
                     2,
                 );
                 GpuProfiler::insert_compute_barrier(dev, cb);
@@ -1697,6 +1721,20 @@ impl PathBEngine {
         batch: &[BatchTokenInput<'_>],
         compute_logits: bool,
     ) -> Result<(Vec<u32>, f64, f64)> {
+        self.step_batch_sampled(engine, ctx, prof, batch, compute_logits, None)
+    }
+
+    /// Execute ONE batched Path B step with optional per-sequence GPU Gumbel-Max temperature sampling!
+    /// `sample_cfgs`: optional slice of `(temperature, seed)` matching `batch.len()`.
+    pub fn step_batch_sampled(
+        &mut self,
+        engine: &Qwen4Engine,
+        ctx: &VkContext,
+        prof: &GpuProfiler,
+        batch: &[BatchTokenInput<'_>],
+        compute_logits: bool,
+        sample_cfgs: Option<&[(f32, u32)]>,
+    ) -> Result<(Vec<u32>, f64, f64)> {
         let b = batch.len();
         if b == 0 || b > self.max_batch {
             return Err(anyhow!("Invalid batch size {b} (max_batch={})", self.max_batch));
@@ -1704,10 +1742,24 @@ impl PathBEngine {
 
         let t_prep = Instant::now();
         self.prepare_batch_inputs(engine, batch)?;
+        let mut use_gumbel = false;
+        if let Some(cfgs) = sample_cfgs {
+            if cfgs.iter().any(|&(t, _)| t > 1e-4) {
+                use_gumbel = true;
+                let off = self.scratch.sample_cfg_off as usize;
+                let dst = bytemuck::cast_slice_mut::<u8, u32>(
+                    &mut self.scratch.buf.as_bytes_mut()[off..off + b * 8],
+                );
+                for (i, &(temp, seed)) in cfgs.iter().enumerate() {
+                    dst[i * 2] = temp.to_bits();
+                    dst[i * 2 + 1] = seed;
+                }
+            }
+        }
         let prep_sec = t_prep.elapsed().as_secs_f64();
 
         let gpu_sec = prof.record_and_run_timed(ctx, |dev, cb| {
-            self.record_batch_graph(engine, dev, cb, b as u32, compute_logits, |_, _| {});
+            self.record_batch_graph(engine, dev, cb, b as u32, compute_logits, use_gumbel, |_, _| {});
         })?;
 
         let out_ids = if compute_logits {
@@ -1772,7 +1824,7 @@ impl PathBEngine {
             dev.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, qp, qi);
             qi += 1;
 
-            self.record_batch_graph(engine, dev, cb, b as u32, true, |cb, tag| {
+            self.record_batch_graph(engine, dev, cb, b as u32, true, false, |cb, tag| {
                 dev.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, qp, qi);
                 qi += 1;
                 tags.push(tag);

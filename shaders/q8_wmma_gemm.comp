@@ -15,7 +15,7 @@ layout(buffer_reference, std430, buffer_reference_align = 2)  readonly buffer Sc
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer F16Vec8Buf  { uvec4 data[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4)  writeonly buffer F32Buf     { float data[]; };
 layout(buffer_reference, std430, buffer_reference_align = 2)  writeonly buffer F16Buf     { float16_t data[]; };
-layout(buffer_reference, std430, buffer_reference_align = 4)  writeonly buffer U32Buf     { uint data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  buffer U32Buf               { uint data[]; };
 
 layout(push_constant) uniform PushConstants {
     uint64_t quants_bda;
@@ -23,11 +23,23 @@ layout(push_constant) uniform PushConstants {
     uint64_t x_f16_bda;
     uint64_t y_bda;
     uint64_t aux_bda;
+    uint64_t sample_bda;
     uint m;
     uint n;
     uint k;
-    uint epilogue; // 0=F32, 1=F16, 2=TileArgmax
+    uint epilogue; // 0=F32, 1=F16, 2=TileArgmax(+Gumbel)
 } pc;
+
+uint pcg_hash(uint v) {
+    uint state = v * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+float gumbel_noise(uint seed, uint col) {
+    uint h = pcg_hash(seed ^ (col * 2654435761u));
+    float u = clamp(float(h >> 8u) * (1.0 / 16777216.0), 1e-6, 1.0 - 1e-6);
+    return -log(-log(u));
+}
 
 shared uvec4 smem_A[64 * 5];
 shared uvec4 smem_B[64 * 5];
@@ -61,12 +73,23 @@ void flush_slice_16(uint slice_m_start, uint slice_cnt, uint n_base, uint n_bloc
         float best_v = -3.4e38;
         uint best_i = 0u;
         if (r < slice_cnt) {
+            float temp = 0.0;
+            uint seed = 0u;
+            if (pc.sample_bda != 0ul) {
+                uint row_i = slice_m_start + r;
+                U32Buf sbuf = U32Buf(pc.sample_bda);
+                temp = uintBitsToFloat(sbuf.data[row_i * 2u + 0u]);
+                seed = sbuf.data[row_i * 2u + 1u];
+            }
             uint base_c = l8 * 8u;
             for (uint j = 0u; j < 8u; j++) {
                 uint c = base_c + j;
                 uint col = n_base + c;
                 if (col < pc.n) {
                     float v = smem_C[r * 64u + c];
+                    if (temp > 1e-4) {
+                        v += temp * gumbel_noise(seed, col);
+                    }
                     if (v > best_v) { best_v = v; best_i = col; }
                 }
             }

@@ -1,0 +1,134 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// SPEC_M-Specialized Single-Weight-Load Multi-Token Q8_T16x32 Split-K GEMV (M = 1..5).
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x_id = 0) in;
+layout(constant_id = 1) const uint SPEC_M = 2u;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer QuantsBuf { uvec4 data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2)  readonly buffer ScalesBuf { float16_t data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4Buf   { vec4 data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  writeonly buffer F32Buf  { float data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  writeonly buffer U32Buf  { uint data[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint64_t quants_bda;
+    uint64_t scales_bda;
+    uint64_t x_bda;
+    uint64_t y_bda;
+    uint64_t aux_bda;
+    uint m;
+    uint n;
+    uint k;
+    uint epilogue;
+} pc;
+
+shared float smem_k[8][5][16];
+
+vec4 unpack_u32_i8(uint word) {
+    return vec4(
+        float(bitfieldExtract(int(word), 0, 8)),
+        float(bitfieldExtract(int(word), 8, 8)),
+        float(bitfieldExtract(int(word), 16, 8)),
+        float(bitfieldExtract(int(word), 24, 8))
+    );
+}
+
+#define ACCUM_I8(WORD, OFF) \
+    w = unpack_u32_i8(WORD); \
+    s0 += dot(w, xbuf.data[kv + OFF]); \
+    if (SPEC_M >= 2u) s1 += dot(w, xbuf.data[k_v4 + kv + OFF]); \
+    if (SPEC_M >= 3u) s2 += dot(w, xbuf.data[2u*k_v4 + kv + OFF]); \
+    if (SPEC_M >= 4u) s3 += dot(w, xbuf.data[3u*k_v4 + kv + OFF]); \
+    if (SPEC_M >= 5u) s4 += dot(w, xbuf.data[4u*k_v4 + kv + OFF]);
+
+void main() {
+    uint sg     = gl_SubgroupID;
+    uint num_sg = gl_NumSubgroups;
+    uint lane   = gl_SubgroupInvocationID;
+
+    uint n_tile = gl_WorkGroupID.x;
+    uint num_n_tiles = (pc.n + 15u) >> 4;
+    if (n_tile >= num_n_tiles) return;
+
+    uint num_k_tiles = pc.k >> 5;
+    uint k_v4 = pc.k >> 2;
+    uint row_in_tile = lane & 15u;
+    uint half_k = lane >> 4;
+
+    QuantsBuf quants = QuantsBuf(pc.quants_bda);
+    ScalesBuf scales = ScalesBuf(pc.scales_bda);
+    Vec4Buf xbuf     = Vec4Buf(pc.x_bda);
+
+    uint base_tile = n_tile * num_k_tiles;
+    uint stride_k = num_sg * 2u;
+
+    float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0, a4 = 0.0;
+
+    for (uint kt = sg * 2u + half_k; kt < num_k_tiles; kt += stride_k) {
+        uint row_idx = (base_tile + kt) * 16u + row_in_tile;
+        uvec4 q0 = quants.data[row_idx * 2u + 0u];
+        uvec4 q1 = quants.data[row_idx * 2u + 1u];
+        float sc = float(scales.data[row_idx]);
+
+        vec4 w;
+        uint kv = kt * 8u;
+        float s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0, s4 = 0.0;
+        ACCUM_I8(q0.x, 0u) ACCUM_I8(q0.y, 1u) ACCUM_I8(q0.z, 2u) ACCUM_I8(q0.w, 3u)
+        ACCUM_I8(q1.x, 4u) ACCUM_I8(q1.y, 5u) ACCUM_I8(q1.z, 6u) ACCUM_I8(q1.w, 7u)
+        a0 = fma(s0, sc, a0);
+        if (SPEC_M >= 2u) a1 = fma(s1, sc, a1);
+        if (SPEC_M >= 3u) a2 = fma(s2, sc, a2);
+        if (SPEC_M >= 4u) a3 = fma(s3, sc, a3);
+        if (SPEC_M >= 5u) a4 = fma(s4, sc, a4);
+    }
+
+    a0 += subgroupShuffleXor(a0, 16u); if (lane < 16u) smem_k[sg][0][lane] = a0;
+    if (SPEC_M >= 2u) { a1 += subgroupShuffleXor(a1, 16u); if (lane < 16u) smem_k[sg][1][lane] = a1; }
+    if (SPEC_M >= 3u) { a2 += subgroupShuffleXor(a2, 16u); if (lane < 16u) smem_k[sg][2][lane] = a2; }
+    if (SPEC_M >= 4u) { a3 += subgroupShuffleXor(a3, 16u); if (lane < 16u) smem_k[sg][3][lane] = a3; }
+    if (SPEC_M >= 5u) { a4 += subgroupShuffleXor(a4, 16u); if (lane < 16u) smem_k[sg][4][lane] = a4; }
+    barrier();
+
+    if (pc.epilogue == 0u) {
+        if (sg == 0u && lane < 16u) {
+            uint out_row = n_tile * 16u + lane;
+            if (out_row < pc.n) {
+                F32Buf ybuf = F32Buf(pc.y_bda);
+                for (uint i = 0u; i < SPEC_M; i++) {
+                    float tot = 0.0;
+                    for (uint s = 0u; s < num_sg; s++) tot += smem_k[s][i][lane];
+                    ybuf.data[i * pc.n + out_row] = tot;
+                }
+            }
+        }
+    } else {
+        if (sg == 0u) {
+            uint out_row = n_tile * 16u + (lane & 15u);
+            bool valid = (lane < 16u) && (out_row < pc.n);
+            F32Buf pval = F32Buf(pc.y_bda);
+            U32Buf pidx = U32Buf(pc.aux_bda);
+            for (uint i = 0u; i < SPEC_M; i++) {
+                float v = -3.4e38;
+                if (valid) {
+                    v = 0.0;
+                    for (uint s = 0u; s < num_sg; s++) v += smem_k[s][i][lane];
+                }
+                float gmax = subgroupMax(v);
+                uvec4 mask = subgroupBallot(valid && (v == gmax));
+                uint win = subgroupBallotFindLSB(mask);
+                if (lane == 0u) {
+                    pval.data[i * num_n_tiles + n_tile] = gmax;
+                    pidx.data[i * num_n_tiles + n_tile] = n_tile * 16u + win;
+                }
+            }
+        }
+    }
+}

@@ -9,6 +9,7 @@ use clap::{Parser, Subcommand};
 use std::io::Write;
 use std::time::Instant;
 
+use model::mtp::{SpecMode, SpeculativeEngine};
 use model::path_b::{BatchTokenInput, PathBEngine};
 use model::qwen4::Qwen4Engine;
 use model::tokenizer::ChatMessage;
@@ -79,6 +80,12 @@ enum Cmd {
         /// Print detailed per-component GPU hardware timestamp breakdown
         #[arg(long, default_value_t = false)]
         profile: bool,
+        /// Speculative decoding mode: off | lookup | mtp | hybrid
+        #[arg(long, default_value = "off")]
+        speculative: String,
+        /// Native blk.40 MTP draft length (1..3)
+        #[arg(long, default_value_t = 1)]
+        mtp_draft: usize,
     },
     /// Phase 3: Verify Path B batched inference vs Path A (equivalence + zero cross-slot leakage)
     VerifyPathB {
@@ -158,6 +165,26 @@ enum Cmd {
         /// Enable Qwen4 <think> reasoning by default on /v1/chat/completions
         #[arg(long, default_value_t = false)]
         thinking: bool,
+        /// Speculative decoding mode for Path A: off | lookup | mtp | hybrid
+        #[arg(long, default_value = "hybrid")]
+        speculative: String,
+        /// Native blk.40 MTP draft length (1..3)
+        #[arg(long, default_value_t = 1)]
+        mtp_draft: usize,
+    },
+    /// Phase 4B: Verify & Benchmark Native blk.40 MTP, Prompt Lookup, Hybrid Speculation & Path B Gumbel-Max Sampling
+    BenchSpec {
+        /// Path to Qwen4-35B-A3B GGUF file (or set STRIX_MODEL env var)
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long, default_value_t = 96)]
+        max_tokens: usize,
+        #[arg(long, default_value = "bf16-sr")]
+        deltanet: String,
+        #[arg(long, default_value_t = true)]
+        output_q4: bool,
+        #[arg(long, default_value_t = true)]
+        ple_ram: bool,
     },
 }
 
@@ -246,6 +273,8 @@ fn main() -> Result<()> {
             ple_ram,
             suite,
             profile,
+            speculative,
+            mtp_draft,
         } => {
             let dn_mode = match deltanet.as_str() {
                 "fp32" => 0,
@@ -253,11 +282,17 @@ fn main() -> Result<()> {
                 "bf16-rtn" => 2,
                 _ => 3,
             };
+            let spec_mode = SpecMode::parse(&speculative);
             let model = resolve_model_path(model)?;
             let mut engine = Qwen4Engine::load(&ctx, &alloc, &model, max_ctx, dn_mode, !output_q4)?;
             if ple_ram {
                 engine.warmup_ple_ram()?;
             }
+            let mut spec_eng = if spec_mode != SpecMode::Off {
+                Some(SpeculativeEngine::new(&engine, &ctx, &alloc, spec_mode, mtp_draft)?)
+            } else {
+                None
+            };
 
             let prompts: Vec<String> = if suite {
                 vec![
@@ -273,24 +308,32 @@ fn main() -> Result<()> {
             for (pidx, cur_prompt) in prompts.iter().enumerate() {
                 if pidx > 0 {
                     engine.reset_state();
+                    if let Some(ref mut sp) = spec_eng {
+                        sp.reset();
+                    }
                 }
                 let prompt_ids = engine.tokenizer.encode(cur_prompt);
                 println!(
-                    "\n[Prompt {}/{}] ({} tokens): {:?}",
+                    "\n[Prompt {}/{}] ({} tokens, spec={:?}): {:?}",
                     pidx + 1,
                     prompts.len(),
                     prompt_ids.len(),
+                    spec_mode,
                     cur_prompt
                 );
 
-                // Prefill prompt tokens (only last prompt token computes LM head)
                 let t_pf = Instant::now();
                 let mut next_tok = 0u32;
-                for (i, &tid) in prompt_ids.iter().enumerate() {
-                    let is_last = i + 1 == prompt_ids.len();
-                    let (pred, _, _) = engine.step_single_cb(&ctx, &prof, tid, is_last)?;
-                    if is_last {
-                        next_tok = pred;
+                if let Some(ref mut sp) = spec_eng {
+                    let (first, _) = sp.prefill_prompt(&mut engine, &ctx, &prof, &prompt_ids)?;
+                    next_tok = first;
+                } else {
+                    for (i, &tid) in prompt_ids.iter().enumerate() {
+                        let is_last = i + 1 == prompt_ids.len();
+                        let (pred, _, _) = engine.step_single_cb(&ctx, &prof, tid, is_last)?;
+                        if is_last {
+                            next_tok = pred;
+                        }
                     }
                 }
                 let pf_ms = t_pf.elapsed().as_secs_f64() * 1e3;
@@ -299,58 +342,106 @@ fn main() -> Result<()> {
                 std::io::stdout().flush()?;
 
                 let mut gen_ids = Vec::with_capacity(max_tokens);
-                let mut gpu_times = Vec::with_capacity(max_tokens);
-                let mut prep_times = Vec::with_capacity(max_tokens);
+                let mut total_gpu_s = 0.0f64;
+                let mut total_prep_s = 0.0f64;
+                let mut emitted_after_first = 0usize;
                 let t_dec = Instant::now();
 
-                for step in 0..max_tokens {
-                    gen_ids.push(next_tok);
-                    let piece = engine.tokenizer.decode_token(next_tok);
-                    print!("{piece}");
-                    std::io::stdout().flush()?;
-                    if next_tok == engine.tokenizer.eos_id || step + 1 == max_tokens {
-                        break;
+                gen_ids.push(next_tok);
+                print!("{}", engine.tokenizer.decode_token(next_tok));
+                std::io::stdout().flush()?;
+
+                if !engine.tokenizer.is_stop_token(next_tok) && gen_ids.len() < max_tokens {
+                    if let Some(ref mut sp) = spec_eng {
+                        let mut cur = next_tok;
+                        while gen_ids.len() < max_tokens {
+                            let rem = max_tokens - gen_ids.len();
+                            let (acc, gs) = sp.step_speculative(&mut engine, &ctx, &prof, cur, rem)?;
+                            total_gpu_s += gs;
+                            let mut stopped = false;
+                            for &tid in &acc {
+                                gen_ids.push(tid);
+                                emitted_after_first += 1;
+                                print!("{}", engine.tokenizer.decode_token(tid));
+                                std::io::stdout().flush()?;
+                                cur = tid;
+                                if engine.tokenizer.is_stop_token(tid) || gen_ids.len() >= max_tokens {
+                                    stopped = true;
+                                    break;
+                                }
+                            }
+                            if stopped {
+                                break;
+                            }
+                        }
+                        last_tok_for_prof = cur;
+                    } else {
+                        for _ in 1..max_tokens {
+                            let (pred, gpu_s, prep_s) = engine.step_single_cb(&ctx, &prof, next_tok, true)?;
+                            total_gpu_s += gpu_s;
+                            total_prep_s += prep_s;
+                            next_tok = pred;
+                            gen_ids.push(next_tok);
+                            emitted_after_first += 1;
+                            print!("{}", engine.tokenizer.decode_token(next_tok));
+                            std::io::stdout().flush()?;
+                            if engine.tokenizer.is_stop_token(next_tok) {
+                                break;
+                            }
+                        }
+                        last_tok_for_prof = next_tok;
                     }
-                    let (pred, gpu_s, prep_s) = engine.step_single_cb(&ctx, &prof, next_tok, true)?;
-                    gpu_times.push(gpu_s);
-                    prep_times.push(prep_s);
-                    next_tok = pred;
                 }
-                last_tok_for_prof = next_tok;
                 let wall_s = t_dec.elapsed().as_secs_f64();
-                let n_steps = gpu_times.len().max(1);
-                let total_gpu_s: f64 = gpu_times.iter().sum();
-                let total_prep_s: f64 = prep_times.iter().sum();
-                let avg_gpu_ms = (total_gpu_s / n_steps as f64) * 1e3;
-                let avg_prep_ms = (total_prep_s / n_steps as f64) * 1e3;
-                let avg_wall_ms = (wall_s / n_steps as f64) * 1e3;
+                let n_tok = emitted_after_first.max(1);
+                let avg_gpu_ms = (total_gpu_s / n_tok as f64) * 1e3;
+                let avg_prep_ms = (total_prep_s / n_tok as f64) * 1e3;
+                let avg_wall_ms = (wall_s / n_tok as f64) * 1e3;
                 let avg_submit_ms = (avg_wall_ms - avg_gpu_ms - avg_prep_ms).max(0.0);
 
                 println!("\n");
                 println!("======================================================================");
-                println!("  Phase 2 Path A End-to-End Result (Qwen4-35B-A3B)");
+                println!("  Path A End-to-End Result (Qwen4-35B-A3B, spec={:?})", spec_mode);
                 println!("======================================================================");
                 println!("  Prefill ({} tok)  : {:.2} ms", prompt_ids.len(), pf_ms);
                 println!(
-                    "  Decode  ({} step) : GPU = {:.2} ms/tok ({:.1} tok/s) | Wall = {:.2} ms/tok ({:.1} tok/s)",
-                    n_steps,
+                    "  Decode  ({} tok)  : GPU = {:.2} ms/tok ({:.1} tok/s) | Wall = {:.2} ms/tok ({:.1} tok/s)",
+                    n_tok,
                     avg_gpu_ms,
                     1000.0 / avg_gpu_ms,
                     avg_wall_ms,
                     1000.0 / avg_wall_ms
                 );
-                println!(
-                    "  Wall Breakdown    : GPU = {:.2} ms | CPU(PLE/emb) = {:.2} ms | WDDM/Print = {:.2} ms",
-                    avg_gpu_ms, avg_prep_ms, avg_submit_ms
-                );
+                if let Some(ref sp) = spec_eng {
+                    println!(
+                        "  Spec Stats        : accept={:.1}% ({}/{}) | mean={:.2} tok/verify | PL={} MTP={} | draft={:.1}ms verify={:.1}ms commit={:.1}ms",
+                        sp.stats.accept_rate() * 100.0,
+                        sp.stats.draft_accepted,
+                        sp.stats.draft_proposed,
+                        sp.stats.mean_tokens_per_verify(),
+                        sp.stats.lookup_triggers,
+                        sp.stats.mtp_triggers,
+                        sp.stats.total_draft_ms,
+                        sp.stats.total_verify_ms,
+                        sp.stats.total_commit_ms
+                    );
+                } else {
+                    println!(
+                        "  Wall Breakdown    : GPU = {:.2} ms | CPU(PLE/emb) = {:.2} ms | WDDM/Print = {:.2} ms",
+                        avg_gpu_ms, avg_prep_ms, avg_submit_ms
+                    );
+                }
                 if !suite {
                     println!("  Generated IDs     : {:?}", gen_ids);
                 }
             }
-            if profile {
+            if profile && spec_eng.is_none() {
                 engine.profile_step(&ctx, last_tok_for_prof)?;
             }
 
+            if let Some(sp) = spec_eng {
+                sp.destroy(&ctx.device);
+            }
             engine.reset_state();
             engine.destroy(&ctx.device);
             Ok(())
@@ -1134,6 +1225,43 @@ fn main() -> Result<()> {
             output_q4,
             ple_ram,
             thinking,
+            speculative,
+            mtp_draft,
+        } => {
+            let dn_mode = match deltanet.as_str() {
+                "fp32" => 0,
+                "fp16" => 1,
+                "bf16-rtn" => 2,
+                _ => 3,
+            };
+            let spec_mode = SpecMode::parse(&speculative);
+            let model = resolve_model_path(model)?;
+            let path_a = Qwen4Engine::load(&ctx, &alloc, &model, max_ctx, dn_mode, !output_q4)?;
+            if ple_ram {
+                path_a.warmup_ple_ram()?;
+            }
+            let mut dual = DualPathEngine::new_with_spec(
+                path_a,
+                &ctx,
+                &alloc,
+                max_slots,
+                max_ctx,
+                prefix_cache_slots,
+                dn_mode,
+                spec_mode,
+                mtp_draft,
+            )?;
+            let bind_addr = format!("{host}:{port}");
+            let srv_res = http_server::run_server(&mut dual, &ctx, &prof, &bind_addr, thinking);
+            dual.destroy(&ctx.device);
+            srv_res
+        }
+        Cmd::BenchSpec {
+            model,
+            max_tokens,
+            deltanet,
+            output_q4,
+            ple_ram,
         } => {
             let dn_mode = match deltanet.as_str() {
                 "fp32" => 0,
@@ -1142,23 +1270,213 @@ fn main() -> Result<()> {
                 _ => 3,
             };
             let model = resolve_model_path(model)?;
-            let path_a = Qwen4Engine::load(&ctx, &alloc, &model, max_ctx, dn_mode, !output_q4)?;
+            let mut engine = Qwen4Engine::load(&ctx, &alloc, &model, 2048, dn_mode, !output_q4)?;
             if ple_ram {
-                path_a.warmup_ple_ram()?;
+                engine.warmup_ple_ram()?;
             }
-            let mut dual = DualPathEngine::new(
-                path_a,
-                &ctx,
-                &alloc,
-                max_slots,
-                max_ctx,
-                prefix_cache_slots,
-                dn_mode,
-            )?;
-            let bind_addr = format!("{host}:{port}");
-            let srv_res = http_server::run_server(&mut dual, &ctx, &prof, &bind_addr, thinking);
-            dual.destroy(&ctx.device);
-            srv_res
+            let mut spec = SpeculativeEngine::new(&engine, &ctx, &alloc, SpecMode::Hybrid, 2)?;
+
+            let verbatim_msg = concat!(
+                "Repeat the following Rust struct verbatim, only adding `pub enable_metrics: bool,` right after `pub bind_address: String,`. Output only the Rust code block, nothing else.\n```rust\n",
+                "#[derive(Debug, Clone, PartialEq)]\n",
+                "pub struct EngineConfig {\n",
+                "    pub max_batch_slots: usize,\n",
+                "    pub max_context_tokens: usize,\n",
+                "    pub deltanet_quant_mode: u32,\n",
+                "    pub enable_prefix_cache: bool,\n",
+                "    pub prefix_cache_capacity: usize,\n",
+                "    pub speculative_draft_len: usize,\n",
+                "    pub sampling_temperature: f32,\n",
+                "    pub sampling_top_p: f32,\n",
+                "    pub bind_address: String,\n",
+                "}\n```"
+            );
+            let (verbatim_ids, _) = engine.tokenizer.encode_chat(
+                &[model::tokenizer::ChatMessage {
+                    role: "user".to_string(),
+                    content: verbatim_msg.to_string(),
+                    reasoning: None,
+                }],
+                false,
+            );
+            let workloads: Vec<(&str, Vec<u32>)> = vec![
+                (
+                    "Prose/Reasoning",
+                    engine.tokenizer.encode("Question: A train travels at 80 km/h for 2.5 hours. How many kilometers does it travel? Explain step by step and also compare with a car traveling at 100 km/h.\nAnswer: To find the distance,"),
+                ),
+                (
+                    "Python Code Gen",
+                    engine.tokenizer.encode("def merge_sort(arr):\n    \"\"\"Sort a list in ascending order using merge sort.\"\"\"\n"),
+                ),
+                (
+                    "Code Refactor",
+                    engine.tokenizer.encode(concat!(
+                        "Here is a Rust function:\n```rust\n",
+                        "pub fn compute_metrics(values: &[f64]) -> (f64, f64, f64, f64) {\n",
+                        "    let count = values.len() as f64;\n",
+                        "    let sum: f64 = values.iter().sum();\n",
+                        "    let mean = sum / count;\n",
+                        "    let min_val = values.iter().cloned().fold(f64::INFINITY, f64::min);\n",
+                        "    let max_val = values.iter().cloned().fold(f64::NEG_INFINITY, f64::max);\n",
+                        "    let variance = values.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / count;\n",
+                        "    (mean, min_val, max_val, variance.sqrt())\n",
+                        "}\n```\n",
+                        "Rewrite the exact same function verbatim, only renaming `compute_metrics` to `calculate_stats` and `values` to `samples`:\n```rust\n"
+                    )),
+                ),
+                ("Verbatim Edit (PL)", verbatim_ids),
+            ];
+
+            println!("\n======================================================================");
+            println!("  Phase 4B Speculative Decoding Suite (Native blk.40 MTP + Prompt Lookup)");
+            println!("======================================================================");
+
+            // Quick hardware GPU timestamp breakdown of verify(M=2) and verify(M=5)
+            spec.profile_verify_m(&engine, &ctx, &[100, 200], 64)?;
+            spec.profile_verify_m(&engine, &ctx, &[100, 200, 300, 400, 500], 64)?;
+
+            for (label, prompt_ids) in &workloads {
+                println!("\n--- Workload: {label} (prompt={} tok, max_gen={} tok) ---", prompt_ids.len(), max_tokens);
+
+                // 1. Baseline Path A (Static CB, zero speculation)
+                engine.reset_state();
+                let mut base_first = 0u32;
+                for (i, &tid) in prompt_ids.iter().enumerate() {
+                    let is_last = i + 1 == prompt_ids.len();
+                    let (pred, _, _) = engine.step_single_cb(&ctx, &prof, tid, is_last)?;
+                    if is_last { base_first = pred; }
+                }
+                let mut base_ids = vec![base_first];
+                let mut base_gpu_s = 0.0f64;
+                let t_base = Instant::now();
+                let mut cur = base_first;
+                while base_ids.len() < max_tokens && !engine.tokenizer.is_stop_token(cur) {
+                    let (pred, gs, _) = engine.step_single_cb(&ctx, &prof, cur, true)?;
+                    base_gpu_s += gs;
+                    base_ids.push(pred);
+                    cur = pred;
+                }
+                let base_wall_s = t_base.elapsed().as_secs_f64();
+                let base_n = (base_ids.len() - 1).max(1);
+                let base_gpu_tps = base_n as f64 / base_gpu_s;
+                let base_wall_tps = base_n as f64 / base_wall_s;
+                println!(
+                    "  [Baseline Path A ] {:>3} tok | GPU = {:6.1} tok/s | Wall = {:6.1} tok/s | ref",
+                    base_ids.len(), base_gpu_tps, base_wall_tps
+                );
+                let sample_txt: String = base_ids.iter().take(40).map(|&id| engine.tokenizer.decode_token(id)).collect();
+                println!("    sample: {:?}", sample_txt);
+
+                // 2. Test configurations: MTP(k=1), MTP(k=2), Lookup(k=4), Hybrid(k=1), Hybrid(k=2)
+                let configs = [
+                    ("MTP (k=1)       ", SpecMode::Mtp, 1usize),
+                    ("MTP (k=2)       ", SpecMode::Mtp, 2usize),
+                    ("Lookup (k=4)    ", SpecMode::Lookup, 1usize),
+                    ("Hybrid (k=1)    ", SpecMode::Hybrid, 1usize),
+                    ("Hybrid (k=2)    ", SpecMode::Hybrid, 2usize),
+                ];
+                for (cname, mode, k_mtp) in configs {
+                    spec.mode = mode;
+                    spec.mtp_draft_len = k_mtp;
+                    spec.stats = Default::default();
+                    let (first, _) = spec.prefill_prompt(&mut engine, &ctx, &prof, &prompt_ids)?;
+                    let mut out_ids = vec![first];
+                    let mut gpu_s = 0.0f64;
+                    let t0 = Instant::now();
+                    let mut c = first;
+                    while out_ids.len() < max_tokens && !engine.tokenizer.is_stop_token(c) {
+                        let rem = max_tokens - out_ids.len();
+                        let (acc, gs) = spec.step_speculative(&mut engine, &ctx, &prof, c, rem)?;
+                        gpu_s += gs;
+                        for &tid in &acc {
+                            out_ids.push(tid);
+                            c = tid;
+                            if engine.tokenizer.is_stop_token(tid) || out_ids.len() >= max_tokens {
+                                break;
+                            }
+                        }
+                    }
+                    let wall_s = t0.elapsed().as_secs_f64();
+                    let n_dec = (out_ids.len() - 1).max(1);
+                    let gpu_tps = n_dec as f64 / gpu_s;
+                    let wall_tps = n_dec as f64 / wall_s;
+                    let exact = base_ids.iter().zip(out_ids.iter()).take_while(|(a, b)| a == b).count();
+                    let speedup = wall_tps / base_wall_tps;
+                    println!(
+                        "  [{cname}] {:>3} tok | GPU = {:6.1} tok/s | Wall = {:6.1} tok/s ({:.2}x) | exact={}/{} | acc={:4.1}% mean={:.2} | d={:.0}ms v={:.0}ms c={:.0}ms",
+                        out_ids.len(),
+                        gpu_tps,
+                        wall_tps,
+                        speedup,
+                        exact,
+                        base_ids.len().min(out_ids.len()),
+                        spec.stats.accept_rate() * 100.0,
+                        spec.stats.mean_tokens_per_verify(),
+                        spec.stats.total_draft_ms,
+                        spec.stats.total_verify_ms,
+                        spec.stats.total_commit_ms
+                    );
+                }
+            }
+
+            // 3. Verify Path B GPU Gumbel-Max Temperature Sampling (greedy vs stochastic in SAME batch!)
+            println!("\n======================================================================");
+            println!("  Phase 4B Path B GPU Gumbel-Max Sampling Verification (B=8 Mixed Batch)");
+            println!("======================================================================");
+            let mut path_b = PathBEngine::new(&engine, &ctx, &alloc, 16, 256, dn_mode)?;
+            let p_toks = engine.tokenizer.encode("Once upon a time in a distant galaxy,");
+            let mut slots = Vec::new();
+            let mut hists = vec![Vec::new(); 8];
+            let mut gens = vec![Vec::new(); 8];
+            let mut cur_toks = vec![0u32; 8];
+            for _ in 0..8 {
+                slots.push(path_b.pool.alloc_slot().unwrap());
+            }
+            for (pi, &ptok) in p_toks.iter().enumerate() {
+                let is_last = pi + 1 == p_toks.len();
+                let inps: Vec<BatchTokenInput<'_>> = (0..8)
+                    .map(|i| BatchTokenInput { slot_id: slots[i], pos: pi as u32, tok: ptok, history_before: &hists[i] })
+                    .collect();
+                let cfgs: Vec<(f32, u32)> = (0..8)
+                    .map(|i| if i < 4 { (0.0, 0) } else { (0.85, 1000 + (i as u32) * 97) })
+                    .collect();
+                let (preds, _, _) = path_b.step_batch_sampled(&engine, &ctx, &prof, &inps, is_last, Some(&cfgs))?;
+                for i in 0..8 {
+                    hists[i].push(ptok);
+                    if is_last {
+                        cur_toks[i] = preds[i];
+                        gens[i].push(preds[i]);
+                    }
+                }
+            }
+            for step in 1..20u32 {
+                let inps: Vec<BatchTokenInput<'_>> = (0..8)
+                    .map(|i| BatchTokenInput { slot_id: slots[i], pos: hists[i].len() as u32, tok: cur_toks[i], history_before: &hists[i] })
+                    .collect();
+                let cfgs: Vec<(f32, u32)> = (0..8)
+                    .map(|i| if i < 4 { (0.0, 0) } else { (0.85, 1000 + (i as u32) * 97 + step * 7919) })
+                    .collect();
+                let (preds, _, _) = path_b.step_batch_sampled(&engine, &ctx, &prof, &inps, true, Some(&cfgs))?;
+                for i in 0..8 {
+                    hists[i].push(cur_toks[i]);
+                    cur_toks[i] = preds[i];
+                    gens[i].push(preds[i]);
+                }
+            }
+            let greedy_all_eq = (1..4).all(|i| gens[i] == gens[0]);
+            let stoch_unique: std::collections::HashSet<&Vec<u32>> = (4..8).map(|i| &gens[i]).collect();
+            println!("  Slots 0..3 (temp=0.0 greedy) all identical : {}", greedy_all_eq);
+            println!("  Slots 4..7 (temp=0.85 Gumbel) unique paths : {}/4", stoch_unique.len());
+            for i in [0, 4, 5, 6] {
+                let txt: String = gens[i].iter().map(|&id| engine.tokenizer.decode_token(id)).collect();
+                println!("    [Slot {i} temp={}] {:?}", if i < 4 { "0.00" } else { "0.85" }, txt);
+            }
+            for s in slots { path_b.pool.free_slot(s); }
+
+            path_b.destroy(&ctx.device);
+            spec.destroy(&ctx.device);
+            engine.destroy(&ctx.device);
+            Ok(())
         }
     };
 

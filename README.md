@@ -22,8 +22,31 @@ Dual-Path Vulkan Compute LLM Inference Engine written in **Rust + `ash` + GLSL 4
   * **Seamless Path A ↔ Path B Auto-Switching**: Single-user decode automatically runs on Path A static CB (**84–88 tok/s**); multi-user bursts (`active >= 2`) flush state to `PagedStatePool` via a single GPU CB (`vkCmdCopyBuffer` + `conv_sync.comp` in **~0.35 ms**) and transition transparently into Path B Continuous Batching, then recover right back to Path A when the burst drains.
   * **Hybrid Prefix State Cache (`PrefixStateCache`)**: LRU GPU snapshot pool (`32.2 MiB/entry`) for 30L DeltaNet states + 30L packed FP16 conv + 1L PLE conv combined with **zero-copy reference-counted 10L Paged QSA KV blocks** (`PAGE_SIZE = 16`, strictly CoW-safe). Lazy cache lookup before prefill eliminates multi-agent cold-start thundering herds.
   * **OpenAI-Compatible HTTP/1.1 + SSE Server** (`strix-vk serve`): Lock-free multi-threaded HTTP frontend + dedicated single-threaded Vulkan GPU worker loop supporting `/v1/chat/completions` (exact Qwen4 ChatML + `<think>...</think>` → `reasoning_content` SSE streaming), `/v1/completions` (temperature/top-k/top-p sampling), `/v1/models`, `/v1/metrics`, `/health`, and CORS.
+* **Phase 4B Lossless Speculative Decoding & Path B GPU Gumbel-Max Sampling** (`src/model/mtp.rs`, 6 new SPIR-V 1.6 shaders):
+  * **Native `blk.40` Qwen4 MTP** (`0.45 GiB` UMA + `4.0 MiB` 1L KV): Exact `qwen4exp` `[enorm(e); hnorm(h)_c] → eh_proj → hc_attn → QSA → hc_ffn → 256-Expert MoE → nextn.hc_head → output.weight` achieving **83%–94% Top-1 draft acceptance** at `k = 1`, fused with state commit inside a **single Vulkan Command Buffer** (`commit_and_optional_mtp`) to eliminate WDDM submit/fence stalls.
+  * **Neural-Gated Hybrid Prompt Lookup (`--speculative hybrid --mtp-draft 1`)**: Zero-overhead reverse n-gram (`n = 6..3`) lookup gated against `blk.40`'s cached `d1` (auto-accepting `n >= 5` verbatim streaks and requiring `pl[0] == d1` on shorter `3/4`-grams), eliminating false-positive trigram hijacks on prose/code while unlocking `k = 4` bursts on verbatim code/struct editing.
+  * **Small-M Multi-Token Verify (`M = 1..5`) + Bit-Exact DeltaNet Rollback**:
+    * `hc_spec_m.comp`: L2-coalesced per-token WG (`tok = WG.x`, `28` VGPRs, `1.5 KiB` LDS — **3.14×** faster at `M=5` than multi-token VGPR accumulation).
+    * `q4_gemv_m.comp` / `q8_gemv_m.comp`: `SPEC_M`-specialized single-weight-load Split-K GEMV + fused LM-Head Tile-Argmax.
+    * `deltanet_spec_m.comp`: Fused 16-Wave32 bit-exact multi-token DeltaNet state roll + uniform-barrier LDS Gated RMSNorm (`S_0` kept read-only; `0.15 ms` full-accept copy or `0.22 ms` exact partial rollback).
+    * `moe_spec_m.comp`: `SPEC_M`-specialized 1-load multi-token router, exact 256-expert deduplication, indirect Gate+Up+SwiGLU, and 2×-unrolled dual-burst fused Down+Combine.
+  * **Path B GPU Gumbel-Max Temperature Sampling** (`q4_wmma_gemm.comp`, `q8_wmma_gemm.comp`): Per-request `(temperature, seed)` stochastic sampling fused directly inside the LM-head epilogue with zero extra VRAM or throughput loss.
 
-## Phase 4 Serving, Auto-Switching & Prefix State Cache Results
+## Phase 4B Speculative Decoding & Path B Sampling Results (`bench-spec`)
+
+Measured on AMD Ryzen AI Max+ 395 / Radeon 8060S (`Qwen4-35B-A3B`, `BF16-SR`, `--output-q4`, `--ple-ram`, `max_tokens = 96`, `Verify(M=2) = 15.21 ms`, `Verify(M=5) = 25.29 ms`):
+
+| Workload | Baseline Path A (GPU / Wall) | `MTP (k=1)` (GPU / Wall) | `Hybrid (k=1)` (GPU / Wall) | `Lookup (k=4)` (GPU / Wall) | Speedup vs Path A | vs `llama.cpp` (`50.4 tok/s`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Prose / Reasoning** (`54` tok) | 87.0 / 84.7 tok/s | **113.0 / 109.1 tok/s** (`acc=93.9%`, `96/96` exact) | **108.3 / 105.5 tok/s** (`96/96` exact) | 88.1 / 84.5 tok/s | **1.29×** (`MTP`) / **1.25×** (`Hybrid`) | **2.16× Wall** |
+| **Python Code Gen** (`30` tok) | 84.9 / 81.6 tok/s | **106.7 / 94.1 tok/s** (`acc=82.7%`, `96/96` exact) | **103.8 / 100.1 tok/s** (`96/96` exact) | 83.8 / 80.7 tok/s | **1.23×** (`Hybrid`) | **1.99× Wall** |
+| **Code Refactor** (`302` tok) | 85.3 / 83.1 tok/s | **104.4 / 98.6 tok/s** (`acc=88.0%`) | **105.0 / 101.0 tok/s** (`mean=2.11`) | 88.5 / 85.3 tok/s | **1.22×** (`Hybrid`) | **2.00× Wall** |
+| **Verbatim Struct Edit** (`204` tok) | 79.9 / 76.9 tok/s | **105.6 / 102.9 tok/s** (`acc=90.0%`) | **118.7 / 114.4 tok/s** (`mean=2.79`) | 108.4 / 105.6 tok/s | **1.49×** (`Hybrid`) | **2.27× Wall** |
+
+* **Path B Mixed-Batch GPU Gumbel-Max Sampling (`B = 8` identical prompt)**: Slots `0..3` (`temp = 0.0`) are **100% identical** while Slots `4..7` (`temp = 0.85`) generate **4/4 unique, coherent stories** in the exact same GPU batch.
+* **Live `strix-vk serve --speculative hybrid --mtp-draft 1` HTTP/SSE Validation**: `14/14` HTTP 200 across solo prose, verbatim SSE streaming, 8-client mixed greedy+stochastic concurrent batch (`4/4` unique `temp=0.85` HTTP completions), and post-burst solo recovery; live `/v1/metrics` reported **`path_a_tok_s = 107.4 tok/s` GPU**, `prefix_cache_hits = 2` (`0.47 ms/restore`), `free_slots = 64/64`.
+
+## Phase 4A Serving, Auto-Switching & Prefix State Cache Results
 
 Measured end-to-end on AMD Ryzen AI Max+ 395 / Radeon 8060S (`Qwen4-35B-A3B`, `--output-q4`, `--ple-ram`):
 
@@ -90,14 +113,17 @@ cargo build --release
 # Point STRIX_MODEL to your local Qwen4-35B-A3B GGUF (or pass `--model <path>` on each command)
 $env:STRIX_MODEL = "path\to\qwen4-35b-a3b-q4_k_m.gguf"
 
-# Phase 4: Start OpenAI-Compatible Dual-Path HTTP/1.1 + SSE Server
-.\target\release\strix-vk.exe serve --host 127.0.0.1 --port 8080 --max-slots 128 --max-ctx 2048 --prefix-cache-slots 32 --deltanet bf16-sr --output-q4 --ple-ram
+# Phase 4: Start OpenAI-Compatible Dual-Path HTTP/1.1 + SSE Server (Hybrid Speculative Decoding enabled by default!)
+.\target\release\strix-vk.exe serve --host 127.0.0.1 --port 8080 --max-slots 128 --max-ctx 2048 --prefix-cache-slots 32 --speculative hybrid --mtp-draft 1 --deltanet bf16-sr --output-q4 --ple-ram
 
-# Phase 4: Automated Auto-Switching, Hybrid Prefix State Cache & 1->64->1 Elasticity Suite
+# Phase 4B: Speculative Decoding Suite (MTP k=1/2, Prompt Lookup, Neural-Gated Hybrid) + Path B Gumbel-Max Verification
+.\target\release\strix-vk.exe bench-spec --max-tokens 96 --deltanet bf16-sr --output-q4 --ple-ram
+
+# Phase 4A: Automated Auto-Switching, Hybrid Prefix State Cache & 1->64->1 Elasticity Suite
 .\target\release\strix-vk.exe verify-phase4 --burst-size 64 --deltanet bf16-rtn
 
-# Phase 2: End-to-End Qwen4-35B-A3B Path A inference
-.\target\release\strix-vk.exe run --prompt "The capital of France is" --max-tokens 64 --deltanet bf16-sr --output-q4 --ple-ram --profile
+# Phase 2 / 4B: End-to-End Qwen4-35B-A3B Path A inference (add `--speculative hybrid` for 100-118+ tok/s!)
+.\target\release\strix-vk.exe run --prompt "The capital of France is" --max-tokens 64 --speculative hybrid --mtp-draft 1 --deltanet bf16-sr --output-q4 --ple-ram --profile
 
 # Multi-prompt validation suite (factual + code + math) with high-precision Q8 LM head
 .\target\release\strix-vk.exe run --suite --max-tokens 96 --deltanet bf16-sr --ple-ram
@@ -123,4 +149,5 @@ $env:STRIX_MODEL = "path\to\qwen4-35b-a3b-q4_k_m.gguf"
 * **Phase 1 (Done)**: Core `ash` BDA UMA runtime + unified `Q4_T16x32` layout + verified GEMV / 256-Expert Grouped WMMA / Gated DeltaNet micro-benchmarks.
 * **Phase 2 (Done)**: Complete GGUF parser + streaming `Q4_T16x32`/`Q8_T16x32` repacker + full `Qwen4-35B-A3B` 40-layer single-CB Path A engine hitting **88.4 tok/s GPU / 85.9 tok/s Wall** (**1.75×** `llama.cpp` Vulkan).
 * **Phase 3 (Done)**: Paged DeltaNet + Paged QSA KV pool, Continuous Batching scheduler, 100% GPU MoE token sort + `vkCmdDispatchIndirect` Grouped WMMA, fused Tile-Argmax LM Head, and in-register Chunked Prefill hitting **1,000.3 tok/s GPU / 990.4 tok/s Wall** (`B=512`), **1,531 tok/s** (`PP512`), **1,401 tok/s** (`PP2048`), and **32/32 exact match** vs Path A.
-* **Phase 4 (Done)**: Dynamic Path A/B auto-dispatcher (`0.35 ms` GPU state sync, `32/32` exact live mid-gen switch), Hybrid Prefix State Cache (30L DeltaNet snapshots + zero-copy refcounted 10L Paged QSA KV blocks), 8-Wave32 FlashDecoding QSA (`84.8 tok/s` at `ctx=591`), `HOST_CACHED` UMA sampling (`81.1 tok/s` HTTP wall at `temp=0.7`), and OpenAI-compatible HTTP/1.1 + SSE server (`strix-vk serve`).
+* **Phase 4A (Done)**: Dynamic Path A/B auto-dispatcher (`0.35 ms` GPU state sync, `32/32` exact live mid-gen switch), Hybrid Prefix State Cache (30L DeltaNet snapshots + zero-copy refcounted 10L Paged QSA KV blocks), 8-Wave32 FlashDecoding QSA (`84.8 tok/s` at `ctx=591`), `HOST_CACHED` UMA sampling (`81.1 tok/s` HTTP wall at `temp=0.7`), and OpenAI-compatible HTTP/1.1 + SSE server (`strix-vk serve`).
+* **Phase 4B (Done)**: Native `blk.40` Qwen4 MTP + Neural-Gated Prompt Lookup Hybrid speculative engine (`100.1–114.4 tok/s Wall` / `103.8–118.7 tok/s GPU`, **2.0×–2.3×** `llama.cpp` Vulkan) with fused single-CB commit+MTP, bit-exact DeltaNet rollback, and Path B GPU Gumbel-Max per-request temperature sampling.

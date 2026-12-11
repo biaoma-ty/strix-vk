@@ -30,6 +30,20 @@ impl ComputePipeline {
         required_subgroup_size: Option<u32>,
         spec_id0_u32: Option<u32>,
     ) -> Result<Self> {
+        let mut specs = Vec::new();
+        if let Some(v) = spec_id0_u32 {
+            specs.push((0u32, v));
+        }
+        Self::from_spv_with_specs(ctx, spv_bytes, push_constant_size, required_subgroup_size, &specs)
+    }
+
+    pub fn from_spv_with_specs(
+        ctx: &VkContext,
+        spv_bytes: &[u8],
+        push_constant_size: u32,
+        required_subgroup_size: Option<u32>,
+        specs: &[(u32, u32)],
+    ) -> Result<Self> {
         if spv_bytes.len() % 4 != 0 {
             return Err(anyhow!("SPIR-V byte length must be a multiple of 4"));
         }
@@ -65,21 +79,28 @@ impl ComputePipeline {
         let mut req_sg_info = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
             .required_subgroup_size(required_subgroup_size.unwrap_or(32));
 
-        let spec_val = spec_id0_u32.unwrap_or(0).to_le_bytes();
-        let spec_map = [vk::SpecializationMapEntry::default()
-            .constant_id(0)
-            .offset(0)
-            .size(4)];
+        let mut spec_bytes: Vec<u8> = Vec::with_capacity(specs.len() * 4);
+        let mut spec_map: Vec<vk::SpecializationMapEntry> = Vec::with_capacity(specs.len());
+        for &(id, val) in specs {
+            let off = spec_bytes.len() as u32;
+            spec_bytes.extend_from_slice(&val.to_le_bytes());
+            spec_map.push(
+                vk::SpecializationMapEntry::default()
+                    .constant_id(id)
+                    .offset(off)
+                    .size(4),
+            );
+        }
         let spec_info = vk::SpecializationInfo::default()
             .map_entries(&spec_map)
-            .data(&spec_val);
+            .data(&spec_bytes);
 
         let mut stage = vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::COMPUTE)
             .module(module)
             .name(&entry_name);
 
-        if spec_id0_u32.is_some() {
+        if !specs.is_empty() {
             stage = stage.specialization_info(&spec_info);
         }
 
