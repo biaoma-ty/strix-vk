@@ -187,7 +187,7 @@ impl DualPathEngine {
     }
 
     pub fn new_with_spec(
-        path_a: Qwen4Engine,
+        mut path_a: Qwen4Engine,
         ctx: &VkContext,
         alloc: &UmaAllocator,
         max_slots: usize,
@@ -214,6 +214,18 @@ impl DualPathEngine {
         } else {
             None
         };
+
+        // Release dead repacked weight pages (~21.5 GiB) from the full GGUF mmap;
+        // retain only `token_embd.weight` + `per_layer_token_embd.weight` for CPU lookup!
+        let freed = path_a
+            .gguf
+            .shrink_to_runtime_tensors(&["token_embd.weight", "per_layer_token_embd.weight"])?;
+        if freed > 0 {
+            println!(
+                "  Trimmed GGUF mmap to runtime tables (freed {:.2} GiB dead weight pages from OS RAM)",
+                freed as f64 / (1024.0 * 1024.0 * 1024.0)
+            );
+        }
 
         let mut metrics = EngineMetrics::default();
         metrics.max_slots = max_slots;

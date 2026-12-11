@@ -1,5 +1,5 @@
 use anyhow::{anyhow, Context, Result};
-use memmap2::Mmap;
+use memmap2::{Mmap, MmapOptions};
 use std::collections::HashMap;
 use std::fs::File;
 use std::path::Path;
@@ -152,7 +152,10 @@ pub struct TensorInfo {
 }
 
 pub struct GgufFile {
-    mmap: Mmap,
+    file: File,
+    file_size: u64,
+    full_mmap: Option<Mmap>,
+    slim_mmaps: HashMap<String, Mmap>,
     pub metadata: HashMap<String, GgufValue>,
     pub tensors: HashMap<String, TensorInfo>,
     pub data_offset: u64,
@@ -277,12 +280,52 @@ impl GgufFile {
 
         let data_offset = (((cur.pos + alignment - 1) / alignment) * alignment) as u64;
 
+        let file_size = mmap.len() as u64;
         Ok(Self {
-            mmap,
+            file,
+            file_size,
+            full_mmap: Some(mmap),
+            slim_mmaps: HashMap::new(),
             metadata,
             tensors,
             data_offset,
         })
+    }
+
+    /// Release the full-file GGUF mmap after GPU weight repacking and retain only narrow
+    /// per-tensor mappings for runtime CPU lookup tables (e.g. `token_embd.weight` and
+    /// `per_layer_token_embd.weight`). On Windows UMA systems this immediately frees ~21.5 GiB
+    /// of dead repacked weight pages from the process Working Set so OS RAM stays healthy.
+    pub fn shrink_to_runtime_tensors(&mut self, keep_names: &[&str]) -> Result<u64> {
+        if self.full_mmap.is_none() {
+            return Ok(0);
+        }
+        let mut kept_bytes = 0u64;
+        let mut slim = HashMap::with_capacity(keep_names.len());
+        for &name in keep_names {
+            if let Some(info) = self.tensors.get(name) {
+                let start = self.data_offset + info.rel_offset;
+                let end = start + info.byte_len as u64;
+                if end > self.file_size {
+                    return Err(anyhow!(
+                        "Tensor '{name}' range [{start}..{end}] exceeds file size {}",
+                        self.file_size
+                    ));
+                }
+                let sub = unsafe {
+                    MmapOptions::new()
+                        .offset(start)
+                        .len(info.byte_len)
+                        .map(&self.file)
+                        .with_context(|| format!("Failed to sub-mmap runtime tensor '{name}'"))?
+                };
+                kept_bytes += info.byte_len as u64;
+                slim.insert(name.to_string(), sub);
+            }
+        }
+        self.slim_mmaps = slim;
+        self.full_mmap = None; // UnmapViewOfFile: drops dead weight pages from Working Set!
+        Ok(self.file_size.saturating_sub(kept_bytes))
     }
 
     pub fn meta(&self, key: &str) -> Result<&GgufValue> {
@@ -292,7 +335,7 @@ impl GgufFile {
     }
 
     pub fn file_size_bytes(&self) -> u64 {
-        self.mmap.len() as u64
+        self.file_size
     }
 
     pub fn quantization_label(&self) -> String {
@@ -329,15 +372,22 @@ impl GgufFile {
 
     pub fn tensor_bytes(&self, name: &str) -> Result<(&TensorInfo, &[u8])> {
         let info = self.tensor_info(name)?;
+        if let Some(sub) = self.slim_mmaps.get(name) {
+            return Ok((info, &sub[..]));
+        }
+        let mmap = self
+            .full_mmap
+            .as_ref()
+            .ok_or_else(|| anyhow!("GGUF tensor '{name}' was released after GPU upload"))?;
         let start = (self.data_offset + info.rel_offset) as usize;
         let end = start + info.byte_len;
-        if end > self.mmap.len() {
+        if end > mmap.len() {
             return Err(anyhow!(
                 "Tensor '{name}' range [{start}..{end}] exceeds file size {}",
-                self.mmap.len()
+                mmap.len()
             ));
         }
-        Ok((info, &self.mmap[start..end]))
+        Ok((info, &mmap[start..end]))
     }
 
     /// Zero-copy slice for a single row of a 2D embedding table `[ne0, ne1]` (e.g. token_embd or 14 GB PLE!).
@@ -345,7 +395,15 @@ impl GgufFile {
         let ne0 = info.dims[0] as usize;
         let (bs, bb) = info.ggml_type.block_size_and_bytes()?;
         let row_bytes = (ne0 / bs) * bb;
+        if let Some(sub) = self.slim_mmaps.get(&info.name) {
+            let off = row * row_bytes;
+            return Ok(&sub[off..off + row_bytes]);
+        }
+        let mmap = self
+            .full_mmap
+            .as_ref()
+            .ok_or_else(|| anyhow!("GGUF tensor '{}' was released after GPU upload", info.name))?;
         let start = (self.data_offset + info.rel_offset) as usize + row * row_bytes;
-        Ok(&self.mmap[start..start + row_bytes])
+        Ok(&mmap[start..start + row_bytes])
     }
 }

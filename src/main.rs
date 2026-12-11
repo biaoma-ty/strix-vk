@@ -285,14 +285,17 @@ fn main() -> Result<()> {
             let spec_mode = SpecMode::parse(&speculative);
             let model = resolve_model_path(model)?;
             let mut engine = Qwen4Engine::load(&ctx, &alloc, &model, max_ctx, dn_mode, !output_q4)?;
-            if ple_ram {
-                engine.warmup_ple_ram()?;
-            }
             let mut spec_eng = if spec_mode != SpecMode::Off {
                 Some(SpeculativeEngine::new(&engine, &ctx, &alloc, spec_mode, mtp_draft)?)
             } else {
                 None
             };
+            let _ = engine
+                .gguf
+                .shrink_to_runtime_tensors(&["token_embd.weight", "per_layer_token_embd.weight"]);
+            if ple_ram {
+                engine.warmup_ple_ram()?;
+            }
 
             let prompts: Vec<String> = if suite {
                 vec![
@@ -1237,9 +1240,6 @@ fn main() -> Result<()> {
             let spec_mode = SpecMode::parse(&speculative);
             let model = resolve_model_path(model)?;
             let path_a = Qwen4Engine::load(&ctx, &alloc, &model, max_ctx, dn_mode, !output_q4)?;
-            if ple_ram {
-                path_a.warmup_ple_ram()?;
-            }
             let mut dual = DualPathEngine::new_with_spec(
                 path_a,
                 &ctx,
@@ -1251,6 +1251,9 @@ fn main() -> Result<()> {
                 spec_mode,
                 mtp_draft,
             )?;
+            if ple_ram {
+                dual.path_a.warmup_ple_ram()?;
+            }
             let bind_addr = format!("{host}:{port}");
             let srv_res = http_server::run_server(&mut dual, &ctx, &prof, &bind_addr, thinking);
             dual.destroy(&ctx.device);
@@ -1271,10 +1274,13 @@ fn main() -> Result<()> {
             };
             let model = resolve_model_path(model)?;
             let mut engine = Qwen4Engine::load(&ctx, &alloc, &model, 2048, dn_mode, !output_q4)?;
+            let mut spec = SpeculativeEngine::new(&engine, &ctx, &alloc, SpecMode::Hybrid, 2)?;
+            let _ = engine
+                .gguf
+                .shrink_to_runtime_tensors(&["token_embd.weight", "per_layer_token_embd.weight"]);
             if ple_ram {
                 engine.warmup_ple_ram()?;
             }
-            let mut spec = SpeculativeEngine::new(&engine, &ctx, &alloc, SpecMode::Hybrid, 2)?;
 
             let verbatim_msg = concat!(
                 "Repeat the following Rust struct verbatim, only adding `pub enable_metrics: bool,` right after `pub bind_address: String,`. Output only the Rust code block, nothing else.\n```rust\n",
