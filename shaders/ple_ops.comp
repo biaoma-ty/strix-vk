@@ -1,0 +1,170 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Layer 1 Per-Layer Embedding (PLE) block — exact qwen4exp.cpp lines 1450-1514.
+//   mode 0 (dispatch 4,1,1): Per-stream grouped RMSNorm on key & hidden(res_hc),
+//                            dot / sqrt(2048), signed-sqrt sigmoid gate, gated[c,d] = value[d] * gate[c],
+//                            grouped RMSNorm(gated) * ple_norm_conv -> norm_conv[c,d].
+//   mode 1 (dispatch 32,1,1): Dilated depthwise causal Conv1D (kern=4, dil=3, hist=9) + SiLU
+//                             + res_hc[ch] += gated[ch] + conv_out[ch], and shift conv history!
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf {
+    float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer F16Buf {
+    float16_t data[];
+};
+
+layout(push_constant) uniform PushConstants {
+    uint64_t res_hc_bda;    // [8192] F32 (in/out)
+    uint64_t key_bda;       // [8192] F32 (mode 0) | ple_conv1d_w [4, 8192] F16 (mode 1)
+    uint64_t value_bda;     // [2048] F32 (mode 0) | ple_conv_hist [9, 8192] F32 (mode 1)
+    uint64_t norm_k_bda;    // [8192] F32
+    uint64_t norm_q_bda;    // [8192] F32
+    uint64_t norm_c_bda;    // [8192] F32
+    uint64_t gated_bda;     // [8192] F32 scratch
+    uint64_t norm_out_bda;  // [8192] F32 scratch
+    uint mode;
+    float eps;
+} pc;
+
+shared float smem_a[8];
+shared float smem_b[8];
+
+float silu(float x) {
+    return x / (1.0 + exp(-x));
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+
+    if (pc.mode == 0u) {
+        // 1 workgroup per HC stream (c = 0..3, dim = 2048)
+        uint c = gl_WorkGroupID.x;
+        uint base = c * 2048u;
+
+        F32Buf hidden = F32Buf(pc.res_hc_bda);
+        F32Buf key = F32Buf(pc.key_bda);
+        F32Buf val = F32Buf(pc.value_bda);
+        F32Buf nk = F32Buf(pc.norm_k_bda);
+        F32Buf nq = F32Buf(pc.norm_q_bda);
+        F32Buf nc = F32Buf(pc.norm_c_bda);
+        F32Buf gated = F32Buf(pc.gated_bda);
+        F32Buf norm_out = F32Buf(pc.norm_out_bda);
+
+        // 1. RMS of key_c and hidden_c
+        float ss_k = 0.0;
+        float ss_q = 0.0;
+        for (uint i = tid; i < 2048u; i += 256u) {
+            float kv = key.data[base + i];
+            float qv = hidden.data[base + i];
+            ss_k = fma(kv, kv, ss_k);
+            ss_q = fma(qv, qv, ss_q);
+        }
+        float sg_k = subgroupAdd(ss_k);
+        float sg_q = subgroupAdd(ss_q);
+        if (gl_SubgroupInvocationID == 0u) {
+            smem_a[gl_SubgroupID] = sg_k;
+            smem_b[gl_SubgroupID] = sg_q;
+        }
+        barrier();
+        if (tid == 0u) {
+            float tk = 0.0, tq = 0.0;
+            for (uint s = 0u; s < gl_NumSubgroups; s++) { tk += smem_a[s]; tq += smem_b[s]; }
+            smem_a[0] = inversesqrt(tk / 2048.0 + pc.eps);
+            smem_b[0] = inversesqrt(tq / 2048.0 + pc.eps);
+        }
+        barrier();
+        float inv_k = smem_a[0];
+        float inv_q = smem_b[0];
+
+        // 2. Per-stream dot(normed_key, normed_query)
+        float dp = 0.0;
+        for (uint i = tid; i < 2048u; i += 256u) {
+            float k_n = key.data[base + i] * inv_k * nk.data[base + i];
+            float q_n = hidden.data[base + i] * inv_q * nq.data[base + i];
+            dp = fma(k_n, q_n, dp);
+        }
+        float sg_dp = subgroupAdd(dp);
+        if (gl_SubgroupInvocationID == 0u) smem_a[gl_SubgroupID] = sg_dp;
+        barrier();
+        if (tid == 0u) {
+            float tot = 0.0;
+            for (uint s = 0u; s < gl_NumSubgroups; s++) tot += smem_a[s];
+            float s_scaled = tot * inversesqrt(2048.0);
+            float mag = sqrt(max(abs(s_scaled), 1e-6));
+            float sgn = (s_scaled > 0.0) ? 1.0 : ((s_scaled < 0.0) ? -1.0 : 0.0);
+            smem_a[0] = 1.0 / (1.0 + exp(-(sgn * mag))); // ple_gate[c]
+        }
+        barrier();
+        float g = smem_a[0];
+
+        // 3. gated[c, i] = value[i] * g, and compute RMS for ple_norm_conv
+        float ss_g = 0.0;
+        for (uint i = tid; i < 2048u; i += 256u) {
+            float gv = val.data[i] * g;
+            gated.data[base + i] = gv;
+            ss_g = fma(gv, gv, ss_g);
+        }
+        float sg_g = subgroupAdd(ss_g);
+        if (gl_SubgroupInvocationID == 0u) smem_a[gl_SubgroupID] = sg_g;
+        barrier();
+        if (tid == 0u) {
+            float tg = 0.0;
+            for (uint s = 0u; s < gl_NumSubgroups; s++) tg += smem_a[s];
+            smem_a[0] = inversesqrt(tg / 2048.0 + pc.eps);
+        }
+        barrier();
+        float inv_g = smem_a[0];
+
+        for (uint i = tid; i < 2048u; i += 256u) {
+            norm_out.data[base + i] = gated.data[base + i] * inv_g * nc.data[base + i];
+        }
+    } else {
+        // mode 1: Dilated causal depthwise conv1d (kern=4, dil=3, hist=9) over 8192 channels!
+        uint ch = gl_GlobalInvocationID.x;
+        if (ch >= 8192u) return;
+
+        F32Buf res_hc = F32Buf(pc.res_hc_bda);
+        F16Buf conv_w = F16Buf(pc.key_bda);       // [4, 8192] F16 -> ch*4 + k
+        F32Buf hist   = F32Buf(pc.value_bda);     // [9, 8192] F32 -> ch*9 + [0..8]
+        F32Buf gated  = F32Buf(pc.gated_bda);
+        F32Buf cur_n  = F32Buf(pc.norm_out_bda);
+
+        uint hbase = ch * 9u;
+        float h0 = hist.data[hbase + 0u]; // t - 9
+        float h1 = hist.data[hbase + 1u];
+        float h2 = hist.data[hbase + 2u];
+        float h3 = hist.data[hbase + 3u]; // t - 6
+        float h4 = hist.data[hbase + 4u];
+        float h5 = hist.data[hbase + 5u];
+        float h6 = hist.data[hbase + 6u]; // t - 3
+        float h7 = hist.data[hbase + 7u];
+        float h8 = hist.data[hbase + 8u]; // t - 1
+        float x  = cur_n.data[ch];        // t
+
+        uint wbase = ch * 4u;
+        float acc = float(conv_w.data[wbase + 0u]) * h0
+                  + float(conv_w.data[wbase + 1u]) * h3
+                  + float(conv_w.data[wbase + 2u]) * h6
+                  + float(conv_w.data[wbase + 3u]) * x;
+
+        // Shift conv history
+        hist.data[hbase + 0u] = h1;
+        hist.data[hbase + 1u] = h2;
+        hist.data[hbase + 2u] = h3;
+        hist.data[hbase + 3u] = h4;
+        hist.data[hbase + 4u] = h5;
+        hist.data[hbase + 5u] = h6;
+        hist.data[hbase + 6u] = h7;
+        hist.data[hbase + 7u] = h8;
+        hist.data[hbase + 8u] = x;
+
+        res_hc.data[ch] += gated.data[ch] + silu(acc);
+    }
+}

@@ -1,0 +1,172 @@
+#version 460
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+// Path B (Optimized): 256-Expert Token-Sorted Fused Q4_T16x32 + FP16 WMMA Grouped GEMM.
+//   - Adaptive BM = 16 or 32 (up to 32 tokens share ONE single expert weight load!)
+//   - BN = 64, BK = 32, 4 Wave32 subgroups (128 threads)
+//   - Vectorized 128-bit uvec4 LDS writes with padded stride (5 uvec4s = 80B -> ZERO bank conflicts!)
+//   - Total LDS = 2.5 + 5.0 + 4.0 = 11.5 KiB (2+ WGs/CU in 32 KiB LDS!)
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+struct TileDesc {
+    uint expert_id;
+    uint token_start; // offset into sorted_tokens[] and output Y_sorted[]
+    uint token_count; // 1..32 valid tokens in this M-tile!
+    uint n_block;     // N-block index (each N-block = 64 output cols = 4 N-tiles of 16)
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer QuantsU2Buf {
+    uvec2 data[]; // each 16x32 row = 2 uvec2s (8B each -> 128 threads load 64 rows x 8B = 1024B coalesced!)
+};
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer ScalesBuf {
+    float16_t data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer F16Vec8Buf {
+    uvec4 data[]; // 8 x fp16 per 128-bit load!
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Buf {
+    float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32Buf {
+    uint data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer TileDescBuf {
+    TileDesc data[];
+};
+
+layout(push_constant) uniform PushConstants {
+    uint64_t quants_bda;
+    uint64_t scales_bda;
+    uint64_t x_bda;             // [num_unique_tokens, K] FP16 (16-byte aligned rows)
+    uint64_t y_bda;             // [total_routed_tokens, N] FP32
+    uint64_t sorted_tokens_bda; // [total_routed_tokens] u32
+    uint64_t tiles_bda;         // [num_tiles] TileDesc
+    uint n;
+    uint k;
+} pc;
+
+// Padded stride = 5 uvec4s (= 40 fp16s = 80 bytes): odd multiple of 16B eliminates LDS bank conflicts!
+shared uvec4 smem_A[32 * 5]; // 2.5 KiB: [M=32, K=32] fp16 RowMajor
+shared uvec4 smem_B[64 * 5]; // 5.0 KiB: [N=64, K=32] fp16 -> B=W^T [K, N] is ColumnMajor(stride=5 uvec4s)!
+shared float smem_C[16 * 64]; // 4.0 KiB: bounds-safe staging for 16x64 output slice
+
+uvec4 unpack_8_nibbles_to_f16x8(uint w, float sc) {
+    // 8 nibbles -> 8 fp16s packed into 4 uint32s (= 1 uvec4 = 128-bit ds_write_b128!)
+    uint p0 = packHalf2x16(vec2(float(int((w)       & 0xFu) - 8) * sc, float(int((w >> 4)  & 0xFu) - 8) * sc));
+    uint p1 = packHalf2x16(vec2(float(int((w >> 8)  & 0xFu) - 8) * sc, float(int((w >> 12) & 0xFu) - 8) * sc));
+    uint p2 = packHalf2x16(vec2(float(int((w >> 16) & 0xFu) - 8) * sc, float(int((w >> 20) & 0xFu) - 8) * sc));
+    uint p3 = packHalf2x16(vec2(float(int((w >> 24) & 0xFu) - 8) * sc, float(int((w >> 28) & 0xFu) - 8) * sc));
+    return uvec4(p0, p1, p2, p3);
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x; // 0..127
+    uint sg = gl_SubgroupID;           // 0..3
+
+    TileDescBuf tiles = TileDescBuf(pc.tiles_bda);
+    TileDesc desc = tiles.data[gl_WorkGroupID.x];
+    bool has_second_m = (desc.token_count > 16u);
+
+    uint num_n_tiles = pc.n >> 4;
+    uint num_k_tiles = pc.k >> 5;
+    uint k_uvec4_stride = pc.k >> 3; // K / 8 (each uvec4 = 8 fp16s)
+
+    QuantsU2Buf quants = QuantsU2Buf(pc.quants_bda);
+    ScalesBuf scales = ScalesBuf(pc.scales_bda);
+    F16Vec8Buf xbuf = F16Vec8Buf(pc.x_bda);
+    U32Buf stok = U32Buf(pc.sorted_tokens_bda);
+
+    // 128 threads load smem_A[32 rows x 4 uvec4s] -> 1 uvec4 per thread!
+    uint a_row = tid >> 2;  // 0..31
+    uint a_col = tid & 3u;  // 0..3 (each uvec4 = 8 fp16s -> 32 fp16s)
+    uint tok_id = (a_row < desc.token_count) ? stok.data[desc.token_start + a_row] : 0u;
+    uint x_row_u4 = tok_id * k_uvec4_stride;
+
+    // 128 threads load smem_B[64 rows x 2 halves] -> 1 uvec2 (16 nibbles) -> 2 uvec4s (16 fp16s) per thread!
+    uint b_row = tid >> 1;            // 0..63
+    uint b_half = tid & 1u;           // 0 (k=0..15) or 1 (k=16..31)
+    uint b_n_tile = desc.n_block * 4u + (b_row >> 4);
+    uint b_r_in_tile = b_row & 15u;
+    uint w_base_tile = (desc.expert_id * num_n_tiles + b_n_tile) * num_k_tiles;
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc0 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc1 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+    for (uint kt = 0u; kt < num_k_tiles; kt++) {
+        // 1. 128-bit load of smem_A
+        if (a_row < desc.token_count) {
+            smem_A[a_row * 5u + a_col] = xbuf.data[x_row_u4 + kt * 4u + a_col];
+        } else {
+            smem_A[a_row * 5u + a_col] = uvec4(0u);
+        }
+
+        // 2. Coalesced 64-bit Q4 load + 128-bit conflict-free LDS stores into smem_B
+        uint row_idx = (w_base_tile + kt) * 16u + b_r_in_tile;
+        uvec2 q2 = quants.data[row_idx * 2u + b_half];
+        float sc = float(scales.data[row_idx]);
+        uint sb_off = b_row * 5u + b_half * 2u;
+        smem_B[sb_off + 0u] = unpack_8_nibbles_to_f16x8(q2.x, sc);
+        smem_B[sb_off + 1u] = unpack_8_nibbles_to_f16x8(q2.y, sc);
+
+        barrier();
+
+        // 3. Hardware FP16->FP32 WMMA (2 K-subtiles x 1 or 2 M-tiles)
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA0;
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB;
+        uint b_sg_row = sg * 16u;
+
+        // K-subtile 0 (k=0..15 -> uvec4 col offset 0)
+        coopMatLoad(matB,  smem_B, b_sg_row * 5u + 0u, 5u, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(matA0, smem_A, 0u,                 5u, gl_CooperativeMatrixLayoutRowMajor);
+        acc0 = coopMatMulAdd(matA0, matB, acc0);
+        if (has_second_m) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA1;
+            coopMatLoad(matA1, smem_A, 16u * 5u + 0u, 5u, gl_CooperativeMatrixLayoutRowMajor);
+            acc1 = coopMatMulAdd(matA1, matB, acc1);
+        }
+
+        // K-subtile 1 (k=16..31 -> uvec4 col offset 2)
+        coopMatLoad(matB,  smem_B, b_sg_row * 5u + 2u, 5u, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(matA0, smem_A, 2u,                 5u, gl_CooperativeMatrixLayoutRowMajor);
+        acc0 = coopMatMulAdd(matA0, matB, acc0);
+        if (has_second_m) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA1;
+            coopMatLoad(matA1, smem_A, 16u * 5u + 2u, 5u, gl_CooperativeMatrixLayoutRowMajor);
+            acc1 = coopMatMulAdd(matA1, matB, acc1);
+        }
+
+        barrier();
+    }
+
+    // 4. Bounds-safe store via 4 KiB smem_C
+    F32Buf ybuf = F32Buf(pc.y_bda);
+    uint n_base = desc.n_block * 64u;
+
+    uint m0_cnt = min(desc.token_count, 16u);
+    coopMatStore(acc0, smem_C, sg * 16u, 64u, gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+    for (uint i = tid; i < m0_cnt * 64u; i += 128u) {
+        uint m = i >> 6;
+        uint c = i & 63u;
+        ybuf.data[(desc.token_start + m) * pc.n + n_base + c] = smem_C[m * 64u + c];
+    }
+
+    if (has_second_m) {
+        barrier();
+        uint m1_cnt = desc.token_count - 16u;
+        coopMatStore(acc1, smem_C, sg * 16u, 64u, gl_CooperativeMatrixLayoutRowMajor);
+        barrier();
+        for (uint i = tid; i < m1_cnt * 64u; i += 128u) {
+            uint m = i >> 6;
+            uint c = i & 63u;
+            ybuf.data[(desc.token_start + 16u + m) * pc.n + n_base + c] = smem_C[m * 64u + c];
+        }
+    }
+}

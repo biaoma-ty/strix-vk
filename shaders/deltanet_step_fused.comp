@@ -1,0 +1,183 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// High-Occupancy 16-Wave32 Fused Path A Gated DeltaNet State Update + LDS Gated RMSNorm * sigmoid(z)!
+//   - Dispatch (32, 1, 1) with 512 threads (16 Wave32s/WG) = 512 Wave32s across all 40 CUs!
+//   - Each Wave32 handles just 8 V-rows (4 pairs of 128-bit uvec4 BF16/FP16 streaming -> 4x shorter tail!)
+//   - Stages all 128 outputs in 512B LDS -> immediate RMSNorm(ssm_norm) * sigmoid(z)!
+layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Vec4Buf  { vec4 data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Uvec4Buf { uvec4 data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  buffer F32Buf   { float data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  readonly buffer U32Buf { uint data[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint64_t state_bda;
+    uint64_t conv_out_bda; // Q[0..2048] | K[2048..4096] | V[4096..8192]
+    uint64_t gate_bda;     // [32, 2] (alpha, beta)
+    uint64_t z_bda;        // [4096] F32 (at &qkvz[8192])
+    uint64_t ssm_norm_bda; // [128] F32
+    uint64_t out_bda;      // [4096] F32
+    uint64_t meta_bda;     // [pos, step_seed] u32
+    uint mode;             // 0=FP32, 1=FP16-RTN, 2=BF16-RTN, 3=BF16-SR
+    uint layer_salt;
+    float eps;
+    uint _pad;
+} pc;
+
+shared float smem_o[128];
+shared float smem_ss[4];
+
+uint pcg_hash(uint v) {
+    uint state = v * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+uint f32_to_bf16_rtn(float x) {
+    uint u = floatBitsToUint(x);
+    return (u + 0x7FFFu + ((u >> 16u) & 1u)) >> 16u;
+}
+uint f32_to_bf16_sr(float x, uint rnd16) {
+    uint u = floatBitsToUint(x);
+    if ((u & 0x7F800000u) == 0x7F800000u) return u >> 16u;
+    return (u + (rnd16 & 0xFFFFu)) >> 16u;
+}
+vec4 unpack_bf16_x4(uvec2 p) {
+    return vec4(
+        uintBitsToFloat((p.x & 0xFFFFu) << 16u),
+        uintBitsToFloat(p.x & 0xFFFF0000u),
+        uintBitsToFloat((p.y & 0xFFFFu) << 16u),
+        uintBitsToFloat(p.y & 0xFFFF0000u)
+    );
+}
+uvec2 pack_bf16_rtn_x4(vec4 v) {
+    return uvec2(
+        f32_to_bf16_rtn(v.x) | (f32_to_bf16_rtn(v.y) << 16u),
+        f32_to_bf16_rtn(v.z) | (f32_to_bf16_rtn(v.w) << 16u)
+    );
+}
+uvec2 pack_bf16_sr_x4(vec4 v, uint seed) {
+    uint r0 = pcg_hash(seed);
+    uint r1 = pcg_hash(seed ^ 0x9E3779B9u);
+    return uvec2(
+        f32_to_bf16_sr(v.x, r0) | (f32_to_bf16_sr(v.y, r0 >> 16u) << 16u),
+        f32_to_bf16_sr(v.z, r1) | (f32_to_bf16_sr(v.w, r1 >> 16u) << 16u)
+    );
+}
+float reduce_half16(float x) {
+    x += subgroupShuffleXor(x, 8u);
+    x += subgroupShuffleXor(x, 4u);
+    x += subgroupShuffleXor(x, 2u);
+    x += subgroupShuffleXor(x, 1u);
+    return x;
+}
+float sigmoid(float x) { return 1.0 / (1.0 + exp(-x)); }
+
+void main() {
+    uint head = gl_WorkGroupID.x;         // 0..31
+    uint qk_head = head & 15u;            // exact qwen4exp: head % 16!
+    uint tid = gl_LocalInvocationID.x;    // 0..511
+    uint sg = gl_SubgroupID;              // 0..15
+    uint lane = gl_SubgroupInvocationID;  // 0..31
+
+    Vec4Buf qbuf = Vec4Buf(pc.conv_out_bda);
+    Vec4Buf kbuf = Vec4Buf(pc.conv_out_bda + 2048ul * 4ul);
+    F32Buf  vbuf = F32Buf(pc.conv_out_bda + 4096ul * 4ul);
+    F32Buf  gbuf = F32Buf(pc.gate_bda);
+
+    float alpha = gbuf.data[head * 2u + 0u];
+    float beta  = gbuf.data[head * 2u + 1u];
+    uint v_base = head * 128u;
+    uint row_start = sg * 8u;             // 16 Wave32s x 8 rows = 128 rows!
+    const float q_scale = 0.08838834764831845; // 1 / sqrt(128)
+
+    if (pc.mode == 0u) {
+        uint qk_v4 = qk_head * 32u + lane;
+        vec4 k4 = kbuf.data[qk_v4];
+        vec4 q4 = qbuf.data[qk_v4];
+        Vec4Buf s_f32 = Vec4Buf(pc.state_bda);
+        uint head_off = head * (128u * 32u);
+
+        for (uint r = 0u; r < 8u; r++) {
+            uint j = row_start + r;
+            uint s_idx = head_off + j * 32u + lane;
+            vec4 s = s_f32.data[s_idx] * alpha;
+            float v_hat = subgroupAdd(dot(s, k4));
+            float delta = beta * (vbuf.data[v_base + j] - v_hat);
+            vec4 s_new = fma(vec4(delta), k4, s);
+            float o_j = subgroupAdd(dot(s_new, q4)) * q_scale;
+            if (lane == 0u) smem_o[j] = o_j;
+            s_f32.data[s_idx] = s_new;
+        }
+    } else {
+        uint lane16 = lane & 15u;
+        uint row_parity = lane >> 4;
+        uint qk_base = qk_head * 32u + lane16 * 2u;
+        vec4 k_lo = kbuf.data[qk_base + 0u];
+        vec4 k_hi = kbuf.data[qk_base + 1u];
+        vec4 q_lo = qbuf.data[qk_base + 0u];
+        vec4 q_hi = qbuf.data[qk_base + 1u];
+
+        Uvec4Buf s_16 = Uvec4Buf(pc.state_bda);
+        uint head_off = head * (128u * 16u);
+        uint step_seed = U32Buf(pc.meta_bda).data[1];
+        uint seed_base = ((step_seed ^ pc.layer_salt) * 2654435761u) ^ (head * 4099u) ^ (lane16 * 131u);
+
+        for (uint r = 0u; r < 8u; r += 2u) {
+            uint j = row_start + r + row_parity;
+            uint s_idx = head_off + j * 16u + lane16;
+            uvec4 raw = s_16.data[s_idx];
+            vec4 s_lo, s_hi;
+            if (pc.mode == 1u) {
+                s_lo = vec4(unpackHalf2x16(raw.x), unpackHalf2x16(raw.y));
+                s_hi = vec4(unpackHalf2x16(raw.z), unpackHalf2x16(raw.w));
+            } else {
+                s_lo = unpack_bf16_x4(raw.xy);
+                s_hi = unpack_bf16_x4(raw.zw);
+            }
+            s_lo *= alpha;
+            s_hi *= alpha;
+            float v_hat = reduce_half16(dot(s_lo, k_lo) + dot(s_hi, k_hi));
+            float delta = beta * (vbuf.data[v_base + j] - v_hat);
+            vec4 sn_lo = fma(vec4(delta), k_lo, s_lo);
+            vec4 sn_hi = fma(vec4(delta), k_hi, s_hi);
+            float o_j = reduce_half16(dot(sn_lo, q_lo) + dot(sn_hi, q_hi)) * q_scale;
+            if (lane16 == 0u) smem_o[j] = o_j;
+
+            uvec4 packed;
+            if (pc.mode == 1u) {
+                packed = uvec4(
+                    packHalf2x16(sn_lo.xy), packHalf2x16(sn_lo.zw),
+                    packHalf2x16(sn_hi.xy), packHalf2x16(sn_hi.zw)
+                );
+            } else if (pc.mode == 2u) {
+                packed = uvec4(pack_bf16_rtn_x4(sn_lo), pack_bf16_rtn_x4(sn_hi));
+            } else {
+                uint sd = seed_base ^ (j * 257u);
+                packed = uvec4(pack_bf16_sr_x4(sn_lo, sd), pack_bf16_sr_x4(sn_hi, sd ^ 0x517CC1B7u));
+            }
+            s_16.data[s_idx] = packed;
+        }
+    }
+
+    // Uniform-control-flow LDS Gated RMSNorm * sigmoid(z)!
+    barrier();
+    if (tid < 128u) {
+        float o = smem_o[tid];
+        float sg_ss = subgroupAdd(o * o);
+        if (lane == 0u) smem_ss[sg] = sg_ss;
+    }
+    barrier();
+    if (tid < 128u) {
+        float o = smem_o[tid];
+        float inv_rms = inversesqrt((smem_ss[0] + smem_ss[1] + smem_ss[2] + smem_ss[3]) / 128.0 + pc.eps);
+        float w = F32Buf(pc.ssm_norm_bda).data[tid];
+        float z = F32Buf(pc.z_bda).data[v_base + tid];
+        F32Buf(pc.out_bda).data[v_base + tid] = (o * inv_rms) * w * sigmoid(z);
+    }
+}

@@ -1,0 +1,45 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+// Fast GPU converter for 30-layer DeltaNet Conv1D history between:
+//   - Path A layout: F32[3] per channel (ch * 3 + 0/1/2)
+//   - Path B layout: packed uvec2 (4x FP16: [h0, h1], [h2, 0]) per channel
+// Dispatch (32, 1, 1) x 256 threads = 8192 channels per layer (< 1 us/layer).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf   { float data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer Uvec2Buf { uvec2 data[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint64_t f32_bda;   // Path A [8192, 3] F32
+    uint64_t pk_bda;    // Path B [8192] uvec2 (packed FP16)
+    uint mode;          // 0: Path B (uvec2) -> Path A (F32[3]); 1: Path A (F32[3]) -> Path B (uvec2)
+    uint _pad;
+} pc;
+
+void main() {
+    uint ch = gl_GlobalInvocationID.x;
+    if (ch >= 8192u) return;
+
+    F32Buf   f32b = F32Buf(pc.f32_bda);
+    Uvec2Buf pkb  = Uvec2Buf(pc.pk_bda);
+    uint fbase = ch * 3u;
+
+    if (pc.mode == 0u) {
+        uvec2 raw = pkb.data[ch];
+        vec2 h01 = unpackHalf2x16(raw.x);
+        vec2 h2p = unpackHalf2x16(raw.y);
+        f32b.data[fbase + 0u] = h01.x;
+        f32b.data[fbase + 1u] = h01.y;
+        f32b.data[fbase + 2u] = h2p.x;
+    } else {
+        float h0 = f32b.data[fbase + 0u];
+        float h1 = f32b.data[fbase + 1u];
+        float h2 = f32b.data[fbase + 2u];
+        pkb.data[ch] = uvec2(
+            packHalf2x16(vec2(h0, h1)),
+            packHalf2x16(vec2(h2, 0.0))
+        );
+    }
+}

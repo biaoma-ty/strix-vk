@@ -1,0 +1,177 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Path B Batched & Paged Wave32 Qwen Sparse Attention (PAGE_SIZE = 16 tokens):
+//   mode 0 (dispatch 18, B, 1): De-interleave [Q|gate], RMSNorm + NeoX IMRoPE -> write K/V into Paged KV block!
+//   mode 1 (dispatch 16, B, 1): Barrier-free Wave32 Paged GQA Decode + sigmoid(gate) -> out_f16[B, 4096]!
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Vec4Buf  { vec4 data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Uvec4Buf { uvec4 data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  readonly buffer U32Buf { uint data[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint64_t qkv_bda;         // m0: [B, 9216] F32      | m1: q_out[B, 4096] F32
+    uint64_t q_norm_bda;      // m0: attn_q_norm[256]   | m1: k_cache (paged uvec4)
+    uint64_t k_norm_bda;      // m0: attn_k_norm[256]   | m1: v_cache (paged uvec4)
+    uint64_t q_out_bda;       // m0: q_out[B, 4096] F32 | m1: gate_out[B, 4096] F32
+    uint64_t gate_bda;        // m0: gate_out[B, 4096]  | m1: attn_out_f16[B, 4096] (uvec4 = 8x f16!)
+    uint64_t k_cache_bda;     // m0: k_cache
+    uint64_t v_cache_bda;     // m0: v_cache
+    uint64_t block_table_bda; // [max_slots, max_pages_per_seq] u32
+    uint64_t slot_ids_bda;    // [B] u32
+    uint64_t seq_pos_bda;     // [B] u32
+    uint mode;
+    uint max_pages_per_seq;
+    float eps;
+    float freq_base;
+} pc;
+
+shared float smem_rot[64];
+
+float sigmoid(float x) { return 1.0 / (1.0 + exp(-x)); }
+
+void main() {
+    uint lane = gl_SubgroupInvocationID; // 0..31 (8 dims/lane)
+    uint tok  = gl_WorkGroupID.y;
+    uint slot = U32Buf(pc.slot_ids_bda).data[tok];
+    uint pos  = U32Buf(pc.seq_pos_bda).data[tok];
+    U32Buf btab = U32Buf(pc.block_table_bda);
+    uint bt_base = slot * pc.max_pages_per_seq;
+
+    if (pc.mode == 0u) {
+        uint wg = gl_WorkGroupID.x; // 0..15=Q, 16..17=KV
+        bool is_q = (wg < 16u);
+        uint h = is_q ? wg : (wg - 16u);
+
+        Vec4Buf src_v4 = Vec4Buf(pc.qkv_bda);
+        Vec4Buf nw_v4  = Vec4Buf(is_q ? pc.q_norm_bda : pc.k_norm_bda);
+
+        uint tok_qkv_v4 = tok * 2304u; // 9216 floats = 2304 vec4s
+        uint src_v4_base = tok_qkv_v4 + (is_q ? (h * 128u) : (2048u + h * 64u));
+        vec4 x0 = src_v4.data[src_v4_base + lane * 2u + 0u];
+        vec4 x1 = src_v4.data[src_v4_base + lane * 2u + 1u];
+
+        if (is_q) {
+            Vec4Buf gbuf = Vec4Buf(pc.gate_bda);
+            uint gbase = tok * 1024u + h * 64u;
+            gbuf.data[gbase + lane * 2u + 0u] = src_v4.data[src_v4_base + 64u + lane * 2u + 0u];
+            gbuf.data[gbase + lane * 2u + 1u] = src_v4.data[src_v4_base + 64u + lane * 2u + 1u];
+        }
+
+        float ss = subgroupAdd(dot(x0, x0) + dot(x1, x1));
+        float inv_rms = inversesqrt(ss / 256.0 + pc.eps);
+        vec4 y0 = x0 * inv_rms * nw_v4.data[lane * 2u + 0u];
+        vec4 y1 = x1 * inv_rms * nw_v4.data[lane * 2u + 1u];
+
+        if (lane < 8u) {
+            uint d = lane * 8u;
+            smem_rot[d + 0u] = y0.x; smem_rot[d + 1u] = y0.y;
+            smem_rot[d + 2u] = y0.z; smem_rot[d + 3u] = y0.w;
+            smem_rot[d + 4u] = y1.x; smem_rot[d + 5u] = y1.y;
+            smem_rot[d + 6u] = y1.z; smem_rot[d + 7u] = y1.w;
+        }
+        subgroupBarrier();
+        float a = smem_rot[lane];
+        float b = smem_rot[lane + 32u];
+        float inv_freq = pow(pc.freq_base, -float(2u * lane) / 64.0);
+        float theta = float(pos) * inv_freq;
+        float cs = cos(theta);
+        float sn = sin(theta);
+        subgroupBarrier();
+        smem_rot[lane]       = a * cs - b * sn;
+        smem_rot[lane + 32u] = a * sn + b * cs;
+        subgroupBarrier();
+
+        if (lane < 8u) {
+            uint d = lane * 8u;
+            y0 = vec4(smem_rot[d + 0u], smem_rot[d + 1u], smem_rot[d + 2u], smem_rot[d + 3u]);
+            y1 = vec4(smem_rot[d + 4u], smem_rot[d + 5u], smem_rot[d + 6u], smem_rot[d + 7u]);
+        }
+
+        if (is_q) {
+            Vec4Buf qout = Vec4Buf(pc.q_out_bda);
+            uint qbase = tok * 1024u + h * 64u;
+            qout.data[qbase + lane * 2u + 0u] = y0;
+            qout.data[qbase + lane * 2u + 1u] = y1;
+        } else {
+            uint phys_page = btab.data[bt_base + (pos >> 4)];
+            uint page_off  = pos & 15u;
+            uint kv_u4 = ((phys_page * 16u + page_off) * 2u + h) * 32u + lane;
+            Uvec4Buf(pc.k_cache_bda).data[kv_u4] = uvec4(
+                packHalf2x16(y0.xy), packHalf2x16(y0.zw),
+                packHalf2x16(y1.xy), packHalf2x16(y1.zw)
+            );
+            uint v_v4_base = tok_qkv_v4 + 2176u + h * 64u;
+            vec4 v0 = src_v4.data[v_v4_base + lane * 2u + 0u];
+            vec4 v1 = src_v4.data[v_v4_base + lane * 2u + 1u];
+            Uvec4Buf(pc.v_cache_bda).data[kv_u4] = uvec4(
+                packHalf2x16(v0.xy), packHalf2x16(v0.zw),
+                packHalf2x16(v1.xy), packHalf2x16(v1.zw)
+            );
+        }
+    } else {
+        // mode 1: Paged GQA Decode (16Q:2KV, d=256, PAGE_SIZE=16) + sigmoid(gate) -> FP16 uvec4 store!
+        uint h_q  = gl_WorkGroupID.x;
+        uint h_kv = h_q >> 3;
+
+        Vec4Buf  qbuf = Vec4Buf(pc.qkv_bda);
+        Uvec4Buf kc   = Uvec4Buf(pc.q_norm_bda);
+        Uvec4Buf vc   = Uvec4Buf(pc.k_norm_bda);
+        Vec4Buf  gbuf = Vec4Buf(pc.q_out_bda);
+        Uvec4Buf obuf = Uvec4Buf(pc.gate_bda);
+
+        uint qbase = tok * 1024u + h_q * 64u;
+        vec4 q0 = qbuf.data[qbase + lane * 2u + 0u];
+        vec4 q1 = qbuf.data[qbase + lane * 2u + 1u];
+
+        vec4 acc0 = vec4(0.0);
+        vec4 acc1 = vec4(0.0);
+        float max_s = -3.4e38;
+        float sum_e = 0.0;
+        const float kq_scale = 0.0625;
+
+        uint last_page = pos >> 4;
+        for (uint lp = 0u; lp <= last_page; lp++) {
+            uint phys_page = btab.data[bt_base + lp];
+            uint n_tok_in_page = (lp < last_page) ? 16u : ((pos & 15u) + 1u);
+            uint page_base_u4 = phys_page * 16u;
+            for (uint off = 0u; off < n_tok_in_page; off++) {
+                uint kv_u4 = ((page_base_u4 + off) * 2u + h_kv) * 32u + lane;
+                uvec4 kr = kc.data[kv_u4];
+                vec4 k0 = vec4(unpackHalf2x16(kr.x), unpackHalf2x16(kr.y));
+                vec4 k1 = vec4(unpackHalf2x16(kr.z), unpackHalf2x16(kr.w));
+
+                float score = subgroupAdd(dot(q0, k0) + dot(q1, k1)) * kq_scale;
+                float new_max = max(max_s, score);
+                float corr = exp(max_s - new_max);
+                float p = exp(score - new_max);
+                sum_e = sum_e * corr + p;
+
+                uvec4 vr = vc.data[kv_u4];
+                vec4 v0 = vec4(unpackHalf2x16(vr.x), unpackHalf2x16(vr.y));
+                vec4 v1 = vec4(unpackHalf2x16(vr.z), unpackHalf2x16(vr.w));
+                acc0 = acc0 * corr + p * v0;
+                acc1 = acc1 * corr + p * v1;
+                max_s = new_max;
+            }
+        }
+
+        float inv_sum = 1.0 / sum_e;
+        vec4 g0 = gbuf.data[qbase + lane * 2u + 0u];
+        vec4 g1 = gbuf.data[qbase + lane * 2u + 1u];
+        vec4 o0 = (acc0 * inv_sum) * vec4(sigmoid(g0.x), sigmoid(g0.y), sigmoid(g0.z), sigmoid(g0.w));
+        vec4 o1 = (acc1 * inv_sum) * vec4(sigmoid(g1.x), sigmoid(g1.y), sigmoid(g1.z), sigmoid(g1.w));
+
+        // 128-bit coalesced FP16 write (8 FP16s/lane -> 512 uvec4s/tok = 4096 FP16s/tok!)
+        uint out_u4 = tok * 512u + h_q * 32u + lane;
+        obuf.data[out_u4] = uvec4(
+            packHalf2x16(o0.xy), packHalf2x16(o0.zw),
+            packHalf2x16(o1.xy), packHalf2x16(o1.zw)
+        );
+    }
+}

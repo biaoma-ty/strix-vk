@@ -1,0 +1,110 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// High-Occupancy 8-Wave32 Split-K Path A MoE Down GEMV + Weighted Reduction across 9 experts!
+// Dispatch (2048/16 = 128, 1, 1) x 256 threads (8 Wave32s) = 1,024 Wave32s (80% GPU occupancy)!
+// For K=512 (16 K-tiles), 8 Wave32s x 2 half_k = ALL 16 K-tiles in parallel (ZERO K-loop per expert)!
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer QuantsBuf { uvec4 data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2)  readonly buffer ScalesBuf { float16_t data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4Buf   { vec4 data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  writeonly buffer OutBuf { float data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  readonly buffer U32Buf  { uint data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  readonly buffer F32Buf  { float data[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint64_t down_exps_q_bda;
+    uint64_t down_exps_s_bda;
+    uint64_t down_sh_q_bda;
+    uint64_t down_sh_s_bda;
+    uint64_t mid_bda;        // [9, 512] F32
+    uint64_t out_bda;        // [2048] F32
+    uint64_t expert_ids_bda; // [8] u32
+    uint64_t expert_w_bda;   // [9] F32
+    uint n;                  // 2048
+    uint k;                  // 512
+} pc;
+
+shared float smem_k[8][16];
+
+float dot_u32_nibbles(uint word, vec4 x0, vec4 x1) {
+    vec4 w0 = vec4(
+        float(int((word)       & 0xFu) - 8),
+        float(int((word >> 4)  & 0xFu) - 8),
+        float(int((word >> 8)  & 0xFu) - 8),
+        float(int((word >> 12) & 0xFu) - 8)
+    );
+    vec4 w1 = vec4(
+        float(int((word >> 16) & 0xFu) - 8),
+        float(int((word >> 20) & 0xFu) - 8),
+        float(int((word >> 24) & 0xFu) - 8),
+        float(int((word >> 28) & 0xFu) - 8)
+    );
+    return dot(w0, x0) + dot(w1, x1);
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = gl_SubgroupID;              // 0..7
+    uint lane = gl_SubgroupInvocationID;  // 0..31
+
+    uint n_tile = gl_WorkGroupID.x;
+    uint num_n_tiles = pc.n >> 4;
+    if (n_tile >= num_n_tiles) return;
+
+    uint num_k_tiles = pc.k >> 5; // 512 / 32 = 16
+    uint row_in_tile = lane & 15u;
+    uint half_k = lane >> 4;
+    uint kt_mine = sg * 2u + half_k; // 0..15
+
+    QuantsBuf dq_exp = QuantsBuf(pc.down_exps_q_bda);
+    ScalesBuf ds_exp = ScalesBuf(pc.down_exps_s_bda);
+    QuantsBuf dq_sh  = QuantsBuf(pc.down_sh_q_bda);
+    ScalesBuf ds_sh  = ScalesBuf(pc.down_sh_s_bda);
+    Vec4Buf mid = Vec4Buf(pc.mid_bda);
+    U32Buf eids = U32Buf(pc.expert_ids_bda);
+    F32Buf ew   = F32Buf(pc.expert_w_bda);
+
+    float total = 0.0;
+    for (uint slot = 0u; slot < 9u; slot++) {
+        bool is_shared = (slot == 8u);
+        uint eid = is_shared ? 0u : eids.data[slot];
+        float weight = ew.data[slot];
+
+        QuantsBuf dq = is_shared ? dq_sh : dq_exp;
+        ScalesBuf ds = is_shared ? ds_sh : ds_exp;
+        uint base_tile = (eid * num_n_tiles + n_tile) * num_k_tiles;
+        uint mid_base_v4 = (slot * pc.k) >> 2;
+
+        float acc = 0.0;
+        for (uint kt = kt_mine; kt < num_k_tiles; kt += 16u) {
+            uint q_idx = (base_tile + kt) * 16u + row_in_tile;
+            uvec4 q = dq.data[q_idx];
+            float sc = float(ds.data[q_idx]);
+            uint xv = mid_base_v4 + kt * 8u;
+            float s = dot_u32_nibbles(q.x, mid.data[xv + 0u], mid.data[xv + 1u])
+                    + dot_u32_nibbles(q.y, mid.data[xv + 2u], mid.data[xv + 3u])
+                    + dot_u32_nibbles(q.z, mid.data[xv + 4u], mid.data[xv + 5u])
+                    + dot_u32_nibbles(q.w, mid.data[xv + 6u], mid.data[xv + 7u]);
+            acc = fma(s, sc, acc);
+        }
+        total = fma(acc, weight, total);
+    }
+
+    total += subgroupShuffleXor(total, 16u);
+    if (lane < 16u) {
+        smem_k[sg][lane] = total;
+    }
+    barrier();
+
+    if (tid < 16u) {
+        float sum = smem_k[0][tid] + smem_k[1][tid] + smem_k[2][tid] + smem_k[3][tid]
+                  + smem_k[4][tid] + smem_k[5][tid] + smem_k[6][tid] + smem_k[7][tid];
+        OutBuf(pc.out_bda).data[n_tile * 16u + tid] = sum;
+    }
+}

@@ -1,0 +1,82 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Two-stage GPU-side greedy argmax over vocab logits (248,320 floats -> single u32 token_id).
+//   mode 0 (dispatch 256,1,1): Each WG reduces a slice -> partial_val[256], partial_idx[256]
+//   mode 1 (dispatch 1,1,1)  : Final reduction over 256 partials -> out_token_id[0], out_val[0]
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf {
+    float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32Buf {
+    uint data[];
+};
+
+layout(push_constant) uniform PushConstants {
+    uint64_t logits_bda;
+    uint64_t partial_val_bda;
+    uint64_t partial_idx_bda;
+    uint64_t out_id_bda;
+    uint mode;
+    uint vocab_size;
+} pc;
+
+shared float smem_val[256];
+shared uint  smem_idx[256];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint wg = gl_WorkGroupID.x;
+
+    if (pc.mode == 0u) {
+        F32Buf logits = F32Buf(pc.logits_bda);
+        float best_v = -3.4e38;
+        uint best_i = 0u;
+        uint stride = gl_NumWorkGroups.x * 256u;
+        for (uint i = wg * 256u + tid; i < pc.vocab_size; i += stride) {
+            float v = logits.data[i];
+            if (v > best_v) {
+                best_v = v;
+                best_i = i;
+            }
+        }
+        smem_val[tid] = best_v;
+        smem_idx[tid] = best_i;
+        barrier();
+        for (uint s = 128u; s > 0u; s >>= 1u) {
+            if (tid < s) {
+                if (smem_val[tid + s] > smem_val[tid]) {
+                    smem_val[tid] = smem_val[tid + s];
+                    smem_idx[tid] = smem_idx[tid + s];
+                }
+            }
+            barrier();
+        }
+        if (tid == 0u) {
+            F32Buf(pc.partial_val_bda).data[wg] = smem_val[0];
+            U32Buf(pc.partial_idx_bda).data[wg] = smem_idx[0];
+        }
+    } else {
+        F32Buf pval = F32Buf(pc.partial_val_bda);
+        U32Buf pidx = U32Buf(pc.partial_idx_bda);
+        smem_val[tid] = pval.data[tid];
+        smem_idx[tid] = pidx.data[tid];
+        barrier();
+        for (uint s = 128u; s > 0u; s >>= 1u) {
+            if (tid < s) {
+                if (smem_val[tid + s] > smem_val[tid]) {
+                    smem_val[tid] = smem_val[tid + s];
+                    smem_idx[tid] = smem_idx[tid + s];
+                }
+            }
+            barrier();
+        }
+        if (tid == 0u) {
+            U32Buf(pc.out_id_bda).data[0] = smem_idx[0];
+        }
+    }
+}

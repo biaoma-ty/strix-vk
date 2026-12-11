@@ -1,0 +1,113 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// Multi-Wave32 Split-K BDA Fused Q8_T16x32 GEMV (8.50 bpp).
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x_id = 0) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer QuantsBuf {
+    uvec4 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer ScalesBuf {
+    float16_t data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4Buf {
+    vec4 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer OutBuf {
+    float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32Buf {
+    uint data[];
+};
+
+layout(push_constant) uniform PushConstants {
+    uint64_t quants_bda;
+    uint64_t scales_bda;
+    uint64_t x_bda;
+    uint64_t y_bda;
+    uint64_t expert_ids_bda;
+    uint n;
+    uint k;
+    uint stride_x_elems;
+} pc;
+
+shared float smem_k[8][16];
+
+float dot_u32_i8(uint word, vec4 x) {
+    vec4 w = vec4(
+        float(bitfieldExtract(int(word), 0, 8)),
+        float(bitfieldExtract(int(word), 8, 8)),
+        float(bitfieldExtract(int(word), 16, 8)),
+        float(bitfieldExtract(int(word), 24, 8))
+    );
+    return dot(w, x);
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = gl_SubgroupID;
+    uint num_sg = gl_NumSubgroups;
+    uint lane = gl_SubgroupInvocationID;
+
+    uint n_tile = gl_WorkGroupID.x;
+    uint num_n_tiles = (pc.n + 15u) >> 4;
+    if (n_tile >= num_n_tiles) return;
+
+    uint slot = gl_WorkGroupID.y;
+    uint expert_id = 0u;
+    if (pc.expert_ids_bda != 0ul) {
+        expert_id = U32Buf(pc.expert_ids_bda).data[slot];
+    }
+
+    uint num_k_tiles = pc.k >> 5;
+    uint row_in_tile = lane & 15u;
+    uint half_k = lane >> 4;
+
+    QuantsBuf quants = QuantsBuf(pc.quants_bda);
+    ScalesBuf scales = ScalesBuf(pc.scales_bda);
+    Vec4Buf xbuf = Vec4Buf(pc.x_bda);
+
+    uint base_tile = (expert_id * num_n_tiles + n_tile) * num_k_tiles;
+    uint x_base_vec4 = (slot * pc.stride_x_elems) >> 2;
+    uint stride_k = num_sg * 2u;
+
+    float acc = 0.0;
+    for (uint kt = sg * 2u + half_k; kt < num_k_tiles; kt += stride_k) {
+        uint row_idx = (base_tile + kt) * 16u + row_in_tile;
+        uvec4 q0 = quants.data[row_idx * 2u + 0u];
+        uvec4 q1 = quants.data[row_idx * 2u + 1u];
+        float sc = float(scales.data[row_idx]);
+
+        uint xv = x_base_vec4 + kt * 8u;
+        float s = dot_u32_i8(q0.x, xbuf.data[xv + 0u])
+                + dot_u32_i8(q0.y, xbuf.data[xv + 1u])
+                + dot_u32_i8(q0.z, xbuf.data[xv + 2u])
+                + dot_u32_i8(q0.w, xbuf.data[xv + 3u])
+                + dot_u32_i8(q1.x, xbuf.data[xv + 4u])
+                + dot_u32_i8(q1.y, xbuf.data[xv + 5u])
+                + dot_u32_i8(q1.z, xbuf.data[xv + 6u])
+                + dot_u32_i8(q1.w, xbuf.data[xv + 7u]);
+        acc = fma(s, sc, acc);
+    }
+
+    acc += subgroupShuffleXor(acc, 16u);
+    if (lane < 16u) {
+        smem_k[sg][lane] = acc;
+    }
+    barrier();
+    if (tid < 16u) {
+        uint out_row = n_tile * 16u + tid;
+        if (out_row < pc.n) {
+            float tot = 0.0;
+            for (uint s = 0u; s < num_sg; s++) {
+                tot += smem_k[s][tid];
+            }
+            OutBuf(pc.y_bda).data[slot * pc.n + out_row] = tot;
+        }
+    }
+}

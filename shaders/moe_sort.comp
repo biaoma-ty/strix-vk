@@ -1,0 +1,197 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// 100% GPU-Side MoE Top-8 Routing, Shared Gate, Counting Sort & Indirect MGroupDesc Generator!
+//   mode 0 (dispatch B, 1, 1): Per-token shared_gate = sigmoid(dot(w_sh, x)) + Wave32 Top-8 + atomicAdd(expert_counts)
+//   mode 1 (dispatch 1, 1, 1): 256-expert exclusive scan -> expert_write_ptr, MGroupDesc[routed + shared], IndirectCmds!
+//   mode 2 (dispatch (B*8+255)/256, 1, 1): Parallel counting-sort scatter -> sorted_tok_ids & token_slot_to_sorted!
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+struct MGroupDesc {
+    uint expert_id;   // 0..255 = routed expert, 256 = shared expert!
+    uint token_start; // 0..B*8-1 (routed) or B*8..B*9-1 (shared)
+    uint token_count; // 1..32
+    uint _pad;
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Uvec4Buf { uvec4 data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  buffer F32Buf            { float data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  buffer U32Buf            { uint data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer GroupBuf{ MGroupDesc data[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint64_t a_bda; // m0: router_logits[B,256] | m1: exp_counts[256]     | m2: topk_ids[B*8]
+    uint64_t b_bda; // m0: w_shexp_f16[2048]    | m1: exp_write_ptr[256]  | m2: exp_write_ptr[256]
+    uint64_t c_bda; // m0: cur_f16[B,2048]      | m1: m_groups[512]       | m2: sorted_tok_ids[B*8]
+    uint64_t d_bda; // m0: topk_ids[B*8]        | m1: indirect_cmds[6] u32| m2: tok_slot_to_sorted[B*8]
+    uint64_t e_bda; // m0: topk_w[B*8]          | m1: 0                   | m2: 0
+    uint64_t f_bda; // m0: shared_gate[B]       | m1: 0                   | m2: 0
+    uint64_t g_bda; // m0: exp_counts[256]      | m1: 0                   | m2: 0
+    uint mode;
+    uint batch;
+} pc;
+
+shared float smem_f[8];
+shared uint  smem_u0[8];
+shared uint  smem_u1[8];
+
+void main() {
+    uint tid  = gl_LocalInvocationID.x;
+    uint sg   = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+
+    if (pc.mode == 0u) {
+        uint tok = gl_WorkGroupID.x;
+
+        // 1. All 256 threads compute shared_gate[tok] = sigmoid(dot(w_shexp_f16, cur_f16[tok])) in 1 uvec4 load!
+        Uvec4Buf wsh = Uvec4Buf(pc.b_bda);
+        Uvec4Buf x16 = Uvec4Buf(pc.c_bda);
+        uvec4 wh = wsh.data[tid];
+        uvec4 xh = x16.data[tok * 256u + tid];
+        float sh_acc = dot(unpackHalf2x16(wh.x), unpackHalf2x16(xh.x))
+                     + dot(unpackHalf2x16(wh.y), unpackHalf2x16(xh.y))
+                     + dot(unpackHalf2x16(wh.z), unpackHalf2x16(xh.z))
+                     + dot(unpackHalf2x16(wh.w), unpackHalf2x16(xh.w));
+        float sg_sh = subgroupAdd(sh_acc);
+        if (lane == 0u) smem_f[sg] = sg_sh;
+        barrier();
+        if (tid == 0u) {
+            float sh_tot = smem_f[0] + smem_f[1] + smem_f[2] + smem_f[3]
+                         + smem_f[4] + smem_f[5] + smem_f[6] + smem_f[7];
+            F32Buf(pc.f_bda).data[tok] = 1.0 / (1.0 + exp(-sh_tot));
+        }
+
+        // 2. Subgroup 0 runs register-only Wave32 Softmax + Top-8 + atomicAdd(expert_counts)!
+        if (sg == 0u) {
+            F32Buf lbuf = F32Buf(pc.a_bda);
+            uint lbase = tok * 256u;
+            float v[8];
+            float lmax = -3.4e38;
+            for (uint j = 0u; j < 8u; j++) {
+                float x = lbuf.data[lbase + j * 32u + lane];
+                v[j] = x;
+                lmax = max(lmax, x);
+            }
+            float gmax = subgroupMax(lmax);
+
+            float lsum = 0.0;
+            for (uint j = 0u; j < 8u; j++) {
+                v[j] = exp(v[j] - gmax);
+                lsum += v[j];
+            }
+            float inv_sum = 1.0 / subgroupAdd(lsum);
+            for (uint j = 0u; j < 8u; j++) {
+                v[j] *= inv_sum;
+            }
+
+            uint top_idx[8];
+            float top_val[8];
+            float top_sum = 0.0;
+            for (uint k = 0u; k < 8u; k++) {
+                float best_l = -1.0;
+                uint best_j = 0u;
+                for (uint j = 0u; j < 8u; j++) {
+                    if (v[j] > best_l) { best_l = v[j]; best_j = j; }
+                }
+                float gbest = subgroupMax(best_l);
+                uvec4 mask = subgroupBallot(best_l == gbest);
+                uint win_lane = subgroupBallotFindLSB(mask);
+                uint win_e = subgroupShuffle(best_j * 32u + lane, win_lane);
+                if (lane == win_lane) {
+                    for (uint j = 0u; j < 8u; j++) {
+                        if (j == best_j) v[j] = -2.0;
+                    }
+                }
+                top_idx[k] = win_e;
+                top_val[k] = gbest;
+                top_sum += gbest;
+            }
+
+            if (lane == 0u) {
+                U32Buf oids = U32Buf(pc.d_bda);
+                F32Buf ow   = F32Buf(pc.e_bda);
+                U32Buf ec   = U32Buf(pc.g_bda);
+                float inv_top = 1.0 / max(top_sum, 1e-12);
+                uint obase = tok * 8u;
+                for (uint k = 0u; k < 8u; k++) {
+                    uint e = top_idx[k];
+                    oids.data[obase + k] = e;
+                    ow.data[obase + k]   = top_val[k] * inv_top;
+                    atomicAdd(ec.data[e], 1u);
+                }
+            }
+        }
+    } else if (pc.mode == 1u) {
+        // Dispatch (1, 1, 1) x 256 threads (1 thread per expert e = 0..255!)
+        uint e = tid;
+        uint cnt = U32Buf(pc.a_bda).data[e];
+        uint mt  = (cnt + 31u) >> 5;
+
+        // 256-element exclusive prefix sums for BOTH `cnt` and `mt`
+        uint exc_c = subgroupExclusiveAdd(cnt);
+        uint exc_t = subgroupExclusiveAdd(mt);
+        uint sg_tot_c = subgroupAdd(cnt);
+        uint sg_tot_t = subgroupAdd(mt);
+        if (lane == 0u) {
+            smem_u0[sg] = sg_tot_c;
+            smem_u1[sg] = sg_tot_t;
+        }
+        barrier();
+
+        uint off_c = 0u;
+        uint off_t = 0u;
+        for (uint s = 0u; s < sg; s++) {
+            off_c += smem_u0[s];
+            off_t += smem_u1[s];
+        }
+        uint exp_off  = off_c + exc_c;
+        uint tile_off = off_t + exc_t;
+
+        U32Buf(pc.b_bda).data[e] = exp_off;
+
+        GroupBuf mg = GroupBuf(pc.c_bda);
+        for (uint t = 0u; t < mt; t++) {
+            uint start = exp_off + t * 32u;
+            uint tcnt  = min(32u, cnt - t * 32u);
+            mg.data[tile_off + t] = MGroupDesc(e, start, tcnt, 0u);
+        }
+
+        // Compute total routed tiles & append Shared Expert tiles (expert_id = 256u)!
+        uint total_routed_tiles = 0u;
+        for (uint s = 0u; s < 8u; s++) total_routed_tiles += smem_u1[s];
+
+        uint sh_tiles = (pc.batch + 31u) >> 5;
+        if (tid < sh_tiles) {
+            uint sh_start = pc.batch * 8u + tid * 32u;
+            uint sh_cnt   = min(32u, pc.batch - tid * 32u);
+            mg.data[total_routed_tiles + tid] = MGroupDesc(256u, sh_start, sh_cnt, 0u);
+        }
+
+        if (tid == 0u) {
+            uint grand_total = total_routed_tiles + sh_tiles;
+            U32Buf ind = U32Buf(pc.d_bda);
+            // VkDispatchIndirectCommand[0] for moe_grouped_wmma_gu: (grand_total, 8, 1)
+            ind.data[0u] = grand_total;
+            ind.data[1u] = 8u;
+            ind.data[2u] = 1u;
+            // VkDispatchIndirectCommand[1] for moe_grouped_wmma_down: (grand_total, 32, 1)
+            ind.data[3u] = grand_total;
+            ind.data[4u] = 32u;
+            ind.data[5u] = 1u;
+        }
+    } else {
+        // mode 2: Parallel counting-sort scatter: dispatch ((B*8 + 255)/256, 1, 1)
+        uint idx = gl_GlobalInvocationID.x;
+        if (idx >= pc.batch * 8u) return;
+        uint tok = idx >> 3;
+        uint e   = U32Buf(pc.a_bda).data[idx];
+        uint pos = atomicAdd(U32Buf(pc.b_bda).data[e], 1u);
+        U32Buf(pc.c_bda).data[pos] = tok;
+        U32Buf(pc.d_bda).data[idx] = pos;
+    }
+}

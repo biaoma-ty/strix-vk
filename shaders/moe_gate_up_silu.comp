@@ -1,0 +1,229 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// Ultra-Fused Path A MoE Kernel:
+//   1. Fused Wave32 Softmax + Top-8 Selection (eliminates 40 router mode-1 dispatches + 40 full GPU barriers!)
+//   2. Interleaved [E, num_n_tiles, 2(gate,up), num_k_tiles] Q4_T16x32 layout (single DRAM row & TLB entry!)
+//   3. 8-Wave32 Split-K x 2x-Unrolled SwiGLU GEMV across all 9 active experts (2,304 Wave32s)!
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x_id = 0) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer QuantsBuf { uvec4 data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2)  readonly buffer ScalesBuf { float16_t data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4Buf   { vec4 data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  buffer F32Buf            { float data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  writeonly buffer U32Buf  { uint data[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint64_t gu_exps_q_bda; // Interleaved [256, 32, 2, 64] quants
+    uint64_t gu_exps_s_bda; // Interleaved [256, 32, 2, 64] scales
+    uint64_t gu_sh_q_bda;   // Interleaved [1, 32, 2, 64] shared quants
+    uint64_t gu_sh_s_bda;   // Interleaved [1, 32, 2, 64] shared scales
+    uint64_t x_bda;         // [2048] F32
+    uint64_t mid_bda;       // [9, 512] F32
+    uint64_t logits_bda;    // [257] F32 from moe_router mode 0
+    uint64_t out_ids_bda;   // [8] u32 (written by WG(0,0) for moe_down!)
+    uint64_t out_w_bda;     // [9] F32 (written by WG(0,0) for moe_down!)
+    uint n;                 // 512
+    uint k;                 // 2048
+} pc;
+
+shared uint  smem_eid;
+shared float smem_g[8][16];
+shared float smem_u[8][16];
+
+float dot_u32_nibbles(uint word, vec4 x0, vec4 x1) {
+    vec4 w0 = vec4(
+        float(int((word)       & 0xFu) - 8),
+        float(int((word >> 4)  & 0xFu) - 8),
+        float(int((word >> 8)  & 0xFu) - 8),
+        float(int((word >> 12) & 0xFu) - 8)
+    );
+    vec4 w1 = vec4(
+        float(int((word >> 16) & 0xFu) - 8),
+        float(int((word >> 20) & 0xFu) - 8),
+        float(int((word >> 24) & 0xFu) - 8),
+        float(int((word >> 28) & 0xFu) - 8)
+    );
+    return dot(w0, x0) + dot(w1, x1);
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = gl_SubgroupID;
+    uint num_sg = gl_NumSubgroups;
+    uint lane = gl_SubgroupInvocationID;
+
+    uint n_tile = gl_WorkGroupID.x;
+    uint num_n_tiles = pc.n >> 4;
+    if (n_tile >= num_n_tiles) return;
+
+    uint slot = gl_WorkGroupID.y;
+    bool is_shared = (slot == 8u);
+
+    // Step 1: Subgroup 0 runs register-only Wave32 Softmax + Top-8 on 1 KiB L2-hot logits[257]!
+    // WG(0, 0) also publishes out_ids[8] + out_w[9] for moe_down. Saves 40 dispatches + 40 barriers!
+    if (sg == 0u && (!is_shared || (n_tile == 0u && slot == 0u))) {
+        F32Buf lbuf = F32Buf(pc.logits_bda);
+        float v[8];
+        float lmax = -3.4e38;
+        for (uint j = 0u; j < 8u; j++) {
+            float x = lbuf.data[j * 32u + lane];
+            v[j] = x;
+            lmax = max(lmax, x);
+        }
+        float gmax = subgroupMax(lmax);
+
+        float lsum = 0.0;
+        for (uint j = 0u; j < 8u; j++) {
+            v[j] = exp(v[j] - gmax);
+            lsum += v[j];
+        }
+        float inv_sum = 1.0 / subgroupAdd(lsum);
+        for (uint j = 0u; j < 8u; j++) {
+            v[j] *= inv_sum;
+        }
+
+        uint top_idx[8];
+        float top_val[8];
+        float top_sum = 0.0;
+        for (uint k_i = 0u; k_i < 8u; k_i++) {
+            float best_l = -1.0;
+            uint best_j = 0u;
+            for (uint j = 0u; j < 8u; j++) {
+                if (v[j] > best_l) {
+                    best_l = v[j];
+                    best_j = j;
+                }
+            }
+            float gbest = subgroupMax(best_l);
+            uvec4 mask = subgroupBallot(best_l == gbest);
+            uint win_lane = subgroupBallotFindLSB(mask);
+            uint win_e = subgroupShuffle(best_j * 32u + lane, win_lane);
+            if (lane == win_lane) {
+                for (uint j = 0u; j < 8u; j++) {
+                    if (j == best_j) v[j] = -2.0;
+                }
+            }
+            top_idx[k_i] = win_e;
+            top_val[k_i] = gbest;
+            top_sum += gbest;
+        }
+
+        if (lane == 0u) {
+            smem_eid = top_idx[slot];
+            if (n_tile == 0u && slot == 0u) {
+                U32Buf oids = U32Buf(pc.out_ids_bda);
+                F32Buf ow   = F32Buf(pc.out_w_bda);
+                float inv_top = 1.0 / max(top_sum, 1e-12);
+                for (uint k_i = 0u; k_i < 8u; k_i++) {
+                    oids.data[k_i] = top_idx[k_i];
+                    ow.data[k_i] = top_val[k_i] * inv_top;
+                }
+                float sh = lbuf.data[256u];
+                ow.data[8u] = 1.0 / (1.0 + exp(-sh));
+            }
+        }
+    }
+    barrier();
+
+    uint expert_id = is_shared ? 0u : smem_eid;
+    uint num_k_tiles = pc.k >> 5;
+    uint row_in_tile = lane & 15u;
+    uint half_k = lane >> 4;
+    uint stride_k = num_sg * 2u;
+
+    QuantsBuf guq = QuantsBuf(is_shared ? pc.gu_sh_q_bda : pc.gu_exps_q_bda);
+    ScalesBuf gus = ScalesBuf(is_shared ? pc.gu_sh_s_bda : pc.gu_exps_s_bda);
+    Vec4Buf xbuf  = Vec4Buf(pc.x_bda);
+
+    // Interleaved layout: gate tile = (global_nt * 2 + 0) * num_k_tiles, up tile = (global_nt * 2 + 1) * num_k_tiles
+    uint global_nt = expert_id * num_n_tiles + n_tile;
+    uint gate_base = (global_nt * 2u + 0u) * num_k_tiles;
+    uint up_base   = (global_nt * 2u + 1u) * num_k_tiles;
+
+    float g_acc0 = 0.0, u_acc0 = 0.0;
+    float g_acc1 = 0.0, u_acc1 = 0.0;
+
+    uint kt = sg * 2u + half_k;
+    for (; kt + stride_k < num_k_tiles; kt += stride_k * 2u) {
+        uint gi0 = (gate_base + kt) * 16u + row_in_tile;
+        uint ui0 = (up_base   + kt) * 16u + row_in_tile;
+        uint gi1 = (gate_base + kt + stride_k) * 16u + row_in_tile;
+        uint ui1 = (up_base   + kt + stride_k) * 16u + row_in_tile;
+
+        // 4 simultaneous bursts within the SAME 32 KiB contiguous DRAM region & TLB page!
+        uvec4 qg0 = guq.data[gi0];
+        uvec4 qu0 = guq.data[ui0];
+        uvec4 qg1 = guq.data[gi1];
+        uvec4 qu1 = guq.data[ui1];
+        float sg0 = float(gus.data[gi0]);
+        float su0 = float(gus.data[ui0]);
+        float sg1 = float(gus.data[gi1]);
+        float su1 = float(gus.data[ui1]);
+
+        uint xv0 = kt * 8u;
+        float dg0 = 0.0, du0 = 0.0;
+        { vec4 a = xbuf.data[xv0 + 0u]; vec4 b = xbuf.data[xv0 + 1u]; dg0 += dot_u32_nibbles(qg0.x, a, b); du0 += dot_u32_nibbles(qu0.x, a, b); }
+        { vec4 a = xbuf.data[xv0 + 2u]; vec4 b = xbuf.data[xv0 + 3u]; dg0 += dot_u32_nibbles(qg0.y, a, b); du0 += dot_u32_nibbles(qu0.y, a, b); }
+        { vec4 a = xbuf.data[xv0 + 4u]; vec4 b = xbuf.data[xv0 + 5u]; dg0 += dot_u32_nibbles(qg0.z, a, b); du0 += dot_u32_nibbles(qu0.z, a, b); }
+        { vec4 a = xbuf.data[xv0 + 6u]; vec4 b = xbuf.data[xv0 + 7u]; dg0 += dot_u32_nibbles(qg0.w, a, b); du0 += dot_u32_nibbles(qu0.w, a, b); }
+        g_acc0 = fma(dg0, sg0, g_acc0);
+        u_acc0 = fma(du0, su0, u_acc0);
+
+        uint xv1 = (kt + stride_k) * 8u;
+        float dg1 = 0.0, du1 = 0.0;
+        { vec4 a = xbuf.data[xv1 + 0u]; vec4 b = xbuf.data[xv1 + 1u]; dg1 += dot_u32_nibbles(qg1.x, a, b); du1 += dot_u32_nibbles(qu1.x, a, b); }
+        { vec4 a = xbuf.data[xv1 + 2u]; vec4 b = xbuf.data[xv1 + 3u]; dg1 += dot_u32_nibbles(qg1.y, a, b); du1 += dot_u32_nibbles(qu1.y, a, b); }
+        { vec4 a = xbuf.data[xv1 + 4u]; vec4 b = xbuf.data[xv1 + 5u]; dg1 += dot_u32_nibbles(qg1.z, a, b); du1 += dot_u32_nibbles(qu1.z, a, b); }
+        { vec4 a = xbuf.data[xv1 + 6u]; vec4 b = xbuf.data[xv1 + 7u]; dg1 += dot_u32_nibbles(qg1.w, a, b); du1 += dot_u32_nibbles(qu1.w, a, b); }
+        g_acc1 = fma(dg1, sg1, g_acc1);
+        u_acc1 = fma(du1, su1, u_acc1);
+    }
+
+    for (; kt < num_k_tiles; kt += stride_k) {
+        uint gi = (gate_base + kt) * 16u + row_in_tile;
+        uint ui = (up_base   + kt) * 16u + row_in_tile;
+        uvec4 qg = guq.data[gi];
+        uvec4 qu = guq.data[ui];
+        float sg_v = float(gus.data[gi]);
+        float su_v = float(gus.data[ui]);
+
+        uint xv = kt * 8u;
+        float dg = 0.0, du = 0.0;
+        { vec4 a = xbuf.data[xv + 0u]; vec4 b = xbuf.data[xv + 1u]; dg += dot_u32_nibbles(qg.x, a, b); du += dot_u32_nibbles(qu.x, a, b); }
+        { vec4 a = xbuf.data[xv + 2u]; vec4 b = xbuf.data[xv + 3u]; dg += dot_u32_nibbles(qg.y, a, b); du += dot_u32_nibbles(qu.y, a, b); }
+        { vec4 a = xbuf.data[xv + 4u]; vec4 b = xbuf.data[xv + 5u]; dg += dot_u32_nibbles(qg.z, a, b); du += dot_u32_nibbles(qu.z, a, b); }
+        { vec4 a = xbuf.data[xv + 6u]; vec4 b = xbuf.data[xv + 7u]; dg += dot_u32_nibbles(qg.w, a, b); du += dot_u32_nibbles(qu.w, a, b); }
+        g_acc0 = fma(dg, sg_v, g_acc0);
+        u_acc0 = fma(du, su_v, u_acc0);
+    }
+
+    float g_acc = g_acc0 + g_acc1;
+    float u_acc = u_acc0 + u_acc1;
+    g_acc += subgroupShuffleXor(g_acc, 16u);
+    u_acc += subgroupShuffleXor(u_acc, 16u);
+
+    if (lane < 16u) {
+        smem_g[sg][lane] = g_acc;
+        smem_u[sg][lane] = u_acc;
+    }
+    barrier();
+
+    if (tid < 16u) {
+        float g = 0.0;
+        float u = 0.0;
+        for (uint s = 0u; s < num_sg; s++) {
+            g += smem_g[s][tid];
+            u += smem_u[s][tid];
+        }
+        float act = (g / (1.0 + exp(-g))) * u;
+        F32Buf(pc.mid_bda).data[slot * pc.n + n_tile * 16u + tid] = act;
+    }
+}

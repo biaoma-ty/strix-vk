@@ -1,0 +1,232 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// Ultra-Fused 256-Thread 8-Way Inter-WG Split-K 4-Stream Hyper-Connections!
+//   mode 0 (dispatch 4,1,1, 256 threads): Vec4 zero-reread Optional HC Combine + Grouped 4-stream RMSNorm -> xn[8192]
+//   mode 1 (dispatch (n+15)/16, 8, 1 = 136 WGs x 8 Wave32s = 1,088 Wave32s — balanced across all 20 WGPs!):
+//          Straight-line 2-burst unrolled Split-K Q4_T16x32 GEMV -> partials[out_row * 8 + k_split] (8.32 KiB)
+//   mode 2 (dispatch 128,1,1, 256 threads = 1,024 Wave32s):
+//          Every thread reduces 2 vec4s (8 partials) -> smem_lo[tid], WG0 writes inject[0..3] at partials[260*8..],
+//          then straight-line 2-burst unrolled hc_up [256 -> 8192] + sigmoid + 0.25*mean -> cur[2048]!
+//   mode 3 (dispatch 32,1,1): Init res_hc[4, 2048] from token_embd[2048].
+//   mode 4 (dispatch 32,1,1): Standalone HC Combine (used only once after blk.0 FFN before blk.1 PLE).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer QuantsBuf { uvec4 data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2)  readonly buffer ScalesBuf { float16_t data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Vec4Buf            { vec4 data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  buffer F32Buf             { float data[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint64_t a_bda;
+    uint64_t b_bda;
+    uint64_t c_bda;
+    uint64_t d_bda;
+    uint64_t e_bda;
+    uint mode;
+    uint n;
+    uint k;
+    float eps;
+} pc;
+
+shared float smem_red[8];
+shared float smem_k[8][16];
+shared float smem_lo[256];
+
+float sigmoid(float x) { return 1.0 / (1.0 + exp(-x)); }
+float silu(float x) { return x / (1.0 + exp(-x)); }
+
+float dot_u32_nibbles(uint word, vec4 x0, vec4 x1) {
+    vec4 w0 = vec4(
+        float(int((word)       & 0xFu) - 8),
+        float(int((word >> 4)  & 0xFu) - 8),
+        float(int((word >> 8)  & 0xFu) - 8),
+        float(int((word >> 12) & 0xFu) - 8)
+    );
+    vec4 w1 = vec4(
+        float(int((word >> 16) & 0xFu) - 8),
+        float(int((word >> 20) & 0xFu) - 8),
+        float(int((word >> 24) & 0xFu) - 8),
+        float(int((word >> 28) & 0xFu) - 8)
+    );
+    return dot(w0, x0) + dot(w1, x1);
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;    // 0..255
+    uint sg  = gl_SubgroupID;             // 0..7
+    uint lane = gl_SubgroupInvocationID;  // 0..31
+
+    if (pc.mode == 0u) {
+        uint c = gl_WorkGroupID.x;
+        uint base_v4 = c * 512u;
+        Vec4Buf res_v4 = Vec4Buf(pc.a_bda);
+        Vec4Buf wn_v4  = Vec4Buf(pc.b_bda);
+        Vec4Buf xn_v4  = Vec4Buf(pc.c_bda);
+
+        bool do_comb = (pc.d_bda != 0ul);
+        vec4 w_inj = do_comb ? vec4(2.0 * sigmoid(F32Buf(pc.e_bda).data[c])) : vec4(0.0);
+        Vec4Buf bout_v4 = Vec4Buf(pc.d_bda);
+
+        vec4 v0 = res_v4.data[base_v4 + tid];
+        vec4 v1 = res_v4.data[base_v4 + tid + 256u];
+        if (do_comb) {
+            v0 = fma(w_inj, bout_v4.data[tid], v0);
+            v1 = fma(w_inj, bout_v4.data[tid + 256u], v1);
+            res_v4.data[base_v4 + tid]        = v0;
+            res_v4.data[base_v4 + tid + 256u] = v1;
+        }
+        float ss = dot(v0, v0) + dot(v1, v1);
+        float sg_ss = subgroupAdd(ss);
+        if (lane == 0u) smem_red[sg] = sg_ss;
+        barrier();
+        if (tid == 0u) {
+            float tot = smem_red[0] + smem_red[1] + smem_red[2] + smem_red[3]
+                      + smem_red[4] + smem_red[5] + smem_red[6] + smem_red[7];
+            smem_red[0] = inversesqrt(tot / 2048.0 + pc.eps);
+        }
+        barrier();
+        vec4 inv_rms = vec4(smem_red[0]);
+        xn_v4.data[base_v4 + tid]        = v0 * inv_rms * wn_v4.data[base_v4 + tid];
+        xn_v4.data[base_v4 + tid + 256u] = v1 * inv_rms * wn_v4.data[base_v4 + tid + 256u];
+    } else if (pc.mode == 1u) {
+        // 8-Way Inter-WG x 8-Wave32 Split-K: 136 WGs x 8 Wave32s = 1,088 Wave32s across all 20 WGPs!
+        // For K=8192 (256 K-tiles), each split covers 32 K-tiles = EXACTLY 2 K-tiles per lane (issued in parallel)!
+        uint n_tile = gl_WorkGroupID.x;
+        uint k_split = gl_WorkGroupID.y; // 0..7
+        uint num_k_tiles = pc.k >> 5;    // 256
+        uint kt0 = k_split * 32u + sg * 2u + (lane >> 4);
+        uint kt1 = kt0 + 16u;
+        uint row_in_tile = lane & 15u;
+
+        QuantsBuf quants = QuantsBuf(pc.a_bda);
+        ScalesBuf scales = ScalesBuf(pc.b_bda);
+        Vec4Buf   xbuf   = Vec4Buf(pc.c_bda);
+
+        uint base_tile = n_tile * num_k_tiles;
+        uint qi0 = (base_tile + kt0) * 16u + row_in_tile;
+        uint qi1 = (base_tile + kt1) * 16u + row_in_tile;
+
+        // Issue BOTH 512-byte Wave32 DRAM bursts back-to-back!
+        uvec4 q0 = quants.data[qi0];
+        uvec4 q1 = quants.data[qi1];
+        float sc0 = float(scales.data[qi0]);
+        float sc1 = float(scales.data[qi1]);
+
+        uint xv0 = kt0 * 8u;
+        float s0 = dot_u32_nibbles(q0.x, xbuf.data[xv0 + 0u], xbuf.data[xv0 + 1u])
+                 + dot_u32_nibbles(q0.y, xbuf.data[xv0 + 2u], xbuf.data[xv0 + 3u])
+                 + dot_u32_nibbles(q0.z, xbuf.data[xv0 + 4u], xbuf.data[xv0 + 5u])
+                 + dot_u32_nibbles(q0.w, xbuf.data[xv0 + 6u], xbuf.data[xv0 + 7u]);
+
+        uint xv1 = kt1 * 8u;
+        float s1 = dot_u32_nibbles(q1.x, xbuf.data[xv1 + 0u], xbuf.data[xv1 + 1u])
+                 + dot_u32_nibbles(q1.y, xbuf.data[xv1 + 2u], xbuf.data[xv1 + 3u])
+                 + dot_u32_nibbles(q1.z, xbuf.data[xv1 + 4u], xbuf.data[xv1 + 5u])
+                 + dot_u32_nibbles(q1.w, xbuf.data[xv1 + 6u], xbuf.data[xv1 + 7u]);
+
+        float acc = fma(s1, sc1, s0 * sc0);
+        acc += subgroupShuffleXor(acc, 16u);
+        if (lane < 16u) {
+            smem_k[sg][lane] = acc;
+        }
+        barrier();
+        if (tid < 16u) {
+            uint out_row = n_tile * 16u + tid;
+            if (out_row < pc.n) {
+                float val = smem_k[0][tid] + smem_k[1][tid] + smem_k[2][tid] + smem_k[3][tid]
+                          + smem_k[4][tid] + smem_k[5][tid] + smem_k[6][tid] + smem_k[7][tid];
+                F32Buf(pc.d_bda).data[out_row * 8u + k_split] = val;
+            }
+        }
+    } else if (pc.mode == 2u) {
+        // 1,024-Wave32 Fused 8-partial reduction + straight-line 2-burst unrolled hc_up [256 -> 8192]!
+        Vec4Buf part_v4 = Vec4Buf(pc.c_bda);
+        vec4 p4 = part_v4.data[tid * 2u + 0u] + part_v4.data[tid * 2u + 1u];
+        smem_lo[tid] = silu((p4.x + p4.y + p4.z + p4.w) * 0.25);
+
+        if (gl_WorkGroupID.x == 0u && tid < 4u && pc.n > 256u) {
+            uint idx = (256u + tid) * 2u;
+            vec4 ip4 = part_v4.data[idx + 0u] + part_v4.data[idx + 1u];
+            F32Buf(pc.c_bda).data[260u * 8u + tid] = (ip4.x + ip4.y + ip4.z + ip4.w) * 0.25;
+        }
+        barrier();
+
+        uint n_tile = gl_WorkGroupID.x;  // 0..127
+        uint c = sg >> 1;                // 0..3
+        uint sg_k = sg & 1u;             // 0 or 1
+        uint num_k_tiles = pc.k >> 5;    // 8
+        uint row_in_tile = lane & 15u;
+        uint half_k = lane >> 4;
+
+        QuantsBuf quants = QuantsBuf(pc.a_bda);
+        ScalesBuf scales = ScalesBuf(pc.b_bda);
+        F32Buf    xnbuf  = F32Buf(pc.d_bda);
+
+        uint full_nt = c * 128u + n_tile;
+        uint base_tile = full_nt * num_k_tiles;
+        uint kt0 = sg_k * 2u + half_k;
+        uint kt1 = kt0 + 4u;
+
+        // Issue BOTH DRAM bursts simultaneously before computing dots!
+        uint qi0 = (base_tile + kt0) * 16u + row_in_tile;
+        uint qi1 = (base_tile + kt1) * 16u + row_in_tile;
+        uvec4 q0 = quants.data[qi0];
+        uvec4 q1 = quants.data[qi1];
+        float sc0 = float(scales.data[qi0]);
+        float sc1 = float(scales.data[qi1]);
+
+        uint b0 = kt0 * 32u;
+        float s0 = dot_u32_nibbles(q0.x, vec4(smem_lo[b0+0u],  smem_lo[b0+1u],  smem_lo[b0+2u],  smem_lo[b0+3u]),
+                                         vec4(smem_lo[b0+4u],  smem_lo[b0+5u],  smem_lo[b0+6u],  smem_lo[b0+7u]))
+                 + dot_u32_nibbles(q0.y, vec4(smem_lo[b0+8u],  smem_lo[b0+9u],  smem_lo[b0+10u], smem_lo[b0+11u]),
+                                         vec4(smem_lo[b0+12u], smem_lo[b0+13u], smem_lo[b0+14u], smem_lo[b0+15u]))
+                 + dot_u32_nibbles(q0.z, vec4(smem_lo[b0+16u], smem_lo[b0+17u], smem_lo[b0+18u], smem_lo[b0+19u]),
+                                         vec4(smem_lo[b0+20u], smem_lo[b0+21u], smem_lo[b0+22u], smem_lo[b0+23u]))
+                 + dot_u32_nibbles(q0.w, vec4(smem_lo[b0+24u], smem_lo[b0+25u], smem_lo[b0+26u], smem_lo[b0+27u]),
+                                         vec4(smem_lo[b0+28u], smem_lo[b0+29u], smem_lo[b0+30u], smem_lo[b0+31u]));
+
+        uint b1 = kt1 * 32u;
+        float s1 = dot_u32_nibbles(q1.x, vec4(smem_lo[b1+0u],  smem_lo[b1+1u],  smem_lo[b1+2u],  smem_lo[b1+3u]),
+                                         vec4(smem_lo[b1+4u],  smem_lo[b1+5u],  smem_lo[b1+6u],  smem_lo[b1+7u]))
+                 + dot_u32_nibbles(q1.y, vec4(smem_lo[b1+8u],  smem_lo[b1+9u],  smem_lo[b1+10u], smem_lo[b1+11u]),
+                                         vec4(smem_lo[b1+12u], smem_lo[b1+13u], smem_lo[b1+14u], smem_lo[b1+15u]))
+                 + dot_u32_nibbles(q1.z, vec4(smem_lo[b1+16u], smem_lo[b1+17u], smem_lo[b1+18u], smem_lo[b1+19u]),
+                                         vec4(smem_lo[b1+20u], smem_lo[b1+21u], smem_lo[b1+22u], smem_lo[b1+23u]))
+                 + dot_u32_nibbles(q1.w, vec4(smem_lo[b1+24u], smem_lo[b1+25u], smem_lo[b1+26u], smem_lo[b1+27u]),
+                                         vec4(smem_lo[b1+28u], smem_lo[b1+29u], smem_lo[b1+30u], smem_lo[b1+31u]));
+
+        float g = fma(s1, sc1, s0 * sc0);
+        g += subgroupShuffleXor(g, 16u);
+        if (lane < 16u) {
+            smem_k[sg][lane] = g;
+        }
+        barrier();
+        if (tid < 16u) {
+            uint d = n_tile * 16u + tid;
+            float mixed = 0.0;
+            for (uint sc_i = 0u; sc_i < 4u; sc_i++) {
+                float gc = smem_k[sc_i * 2u][tid] + smem_k[sc_i * 2u + 1u][tid];
+                mixed = fma(xnbuf.data[sc_i * 2048u + d], sigmoid(gc), mixed);
+            }
+            F32Buf(pc.e_bda).data[d] = mixed * 0.25;
+        }
+    } else if (pc.mode == 3u) {
+        uint gid = gl_GlobalInvocationID.x;
+        if (gid >= 8192u) return;
+        F32Buf(pc.b_bda).data[gid] = F32Buf(pc.a_bda).data[gid & 2047u];
+    } else if (pc.mode == 4u) {
+        uint gid = gl_GlobalInvocationID.x;
+        if (gid >= 8192u) return;
+        uint c = gid >> 11;
+        uint d = gid & 2047u;
+        float w_inj = 2.0 * sigmoid(F32Buf(pc.e_bda).data[c]);
+        F32Buf res_hc = F32Buf(pc.a_bda);
+        res_hc.data[gid] = fma(w_inj, F32Buf(pc.d_bda).data[d], res_hc.data[gid]);
+    }
+}

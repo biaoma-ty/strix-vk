@@ -1,0 +1,126 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// High-Occupancy 4-Wave32 Split-K FP16 MoE Router + Parallel Wave32 Top-8!
+//   mode 0 (dispatch 257,1,1, 128 threads = 1,028 Wave32s = 80% GPU occupancy!): 2 uvec4 loads/lane!
+//   mode 1 (dispatch 1,1,1)  : Wave 0 computes Softmax + 8x subgroupMax/Shuffle Top-8 in registers!
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Uvec4Buf { uvec4 data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4Buf  { vec4 data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  buffer F32Buf           { float data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  writeonly buffer U32Buf { uint data[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint64_t w_router_f16_bda; // [256, 2048] FP16 (256 uvec4s per row!)
+    uint64_t w_shexp_f16_bda;  // [2048] FP16
+    uint64_t x_bda;            // [2048] F32
+    uint64_t logits_bda;       // [257] F32 scratch
+    uint64_t out_ids_bda;      // [8] u32
+    uint64_t out_w_bda;        // [9] F32
+    uint mode;
+    uint _pad;
+} pc;
+
+shared float smem_r[4];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+
+    if (pc.mode == 0u) {
+        uint row = gl_WorkGroupID.x; // 0..255 = routed, 256 = shared gate
+        Vec4Buf xbuf = Vec4Buf(pc.x_bda);
+        Uvec4Buf wbuf = (row < 256u) ? Uvec4Buf(pc.w_router_f16_bda) : Uvec4Buf(pc.w_shexp_f16_bda);
+        uint wbase = (row < 256u) ? (row * 256u) : 0u;
+
+        // 128 threads cover 256 uvec4s in just 2 iterations!
+        uvec4 wh0 = wbuf.data[wbase + tid];
+        uvec4 wh1 = wbuf.data[wbase + tid + 128u];
+
+        vec4 x00 = xbuf.data[tid * 2u + 0u];
+        vec4 x01 = xbuf.data[tid * 2u + 1u];
+        vec4 w00 = vec4(unpackHalf2x16(wh0.x), unpackHalf2x16(wh0.y));
+        vec4 w01 = vec4(unpackHalf2x16(wh0.z), unpackHalf2x16(wh0.w));
+        float acc = dot(w00, x00) + dot(w01, x01);
+
+        uint i1 = tid + 128u;
+        vec4 x10 = xbuf.data[i1 * 2u + 0u];
+        vec4 x11 = xbuf.data[i1 * 2u + 1u];
+        vec4 w10 = vec4(unpackHalf2x16(wh1.x), unpackHalf2x16(wh1.y));
+        vec4 w11 = vec4(unpackHalf2x16(wh1.z), unpackHalf2x16(wh1.w));
+        acc += dot(w10, x10) + dot(w11, x11);
+
+        float sg_sum = subgroupAdd(acc);
+        if (lane == 0u) smem_r[sg] = sg_sum;
+        barrier();
+        if (tid == 0u) {
+            F32Buf(pc.logits_bda).data[row] = smem_r[0] + smem_r[1] + smem_r[2] + smem_r[3];
+        }
+    } else {
+        if (sg > 0u) return;
+        F32Buf lbuf = F32Buf(pc.logits_bda);
+        float v[8];
+        float lmax = -3.4e38;
+        for (uint j = 0u; j < 8u; j++) {
+            float x = lbuf.data[j * 32u + lane];
+            v[j] = x;
+            lmax = max(lmax, x);
+        }
+        float gmax = subgroupMax(lmax);
+
+        float lsum = 0.0;
+        for (uint j = 0u; j < 8u; j++) {
+            v[j] = exp(v[j] - gmax);
+            lsum += v[j];
+        }
+        float inv_sum = 1.0 / subgroupAdd(lsum);
+        for (uint j = 0u; j < 8u; j++) {
+            v[j] *= inv_sum;
+        }
+
+        uint top_idx[8];
+        float top_val[8];
+        float top_sum = 0.0;
+        for (uint k = 0u; k < 8u; k++) {
+            float best_l = -1.0;
+            uint best_j = 0u;
+            for (uint j = 0u; j < 8u; j++) {
+                if (v[j] > best_l) {
+                    best_l = v[j];
+                    best_j = j;
+                }
+            }
+            float gbest = subgroupMax(best_l);
+            uvec4 mask = subgroupBallot(best_l == gbest);
+            uint win_lane = subgroupBallotFindLSB(mask);
+            uint win_e = subgroupShuffle(best_j * 32u + lane, win_lane);
+            if (lane == win_lane) {
+                for (uint j = 0u; j < 8u; j++) {
+                    if (j == best_j) v[j] = -2.0;
+                }
+            }
+            top_idx[k] = win_e;
+            top_val[k] = gbest;
+            top_sum += gbest;
+        }
+
+        if (lane == 0u) {
+            U32Buf oids = U32Buf(pc.out_ids_bda);
+            F32Buf ow   = F32Buf(pc.out_w_bda);
+            float inv_top = 1.0 / max(top_sum, 1e-12);
+            for (uint k = 0u; k < 8u; k++) {
+                oids.data[k] = top_idx[k];
+                ow.data[k] = top_val[k] * inv_top;
+            }
+            float sh = lbuf.data[256u];
+            ow.data[8u] = 1.0 / (1.0 + exp(-sh));
+        }
+    }
+}

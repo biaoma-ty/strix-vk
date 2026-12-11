@@ -1,0 +1,134 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Path B Batched 4-Stream Hyper-Connections (gl_WorkGroupID.y = tok in 0..B-1):
+//   mode 0 (dispatch 4,  B, 1): Optional HC Combine (d_bda!=0) + Grouped RMSNorm -> xn_f16[B, 8192]
+//   mode 1 (dispatch 1,  B, 1): Scale *0.25 + silu([0..256)) -> lo_f16[B, 256] + inject_f32[B, 4] (if n>256)
+//   mode 2 (dispatch 1,  B, 1): 128-bit uvec4 gate_f16[B, 8192] + xn_f16[B, 8192] -> cur_f16[B, 2048]!
+//   mode 3 (dispatch 32, B, 1): Init res_hc[B, 8192] from emb_f32[B, 2048] + convert ple_emb_f32 -> ple_emb_f16
+//   mode 4 (dispatch 32, B, 1): Standalone HC Combine (used only once after blk.0 FFN before blk.1 PLE)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Vec4Buf  { vec4 data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Uvec4Buf { uvec4 data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8)  buffer Uvec2Buf { uvec2 data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  buffer F32Buf   { float data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2)  buffer F16Buf   { float16_t data[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint64_t a_bda; // m0: res_hc | m1: lo_inj_f32 | m2: gate_f16 | m3: emb_f32     | m4: res_hc
+    uint64_t b_bda; // m0: w_norm | m1: lo_f16     | m2: xn_f16   | m3: res_hc      | m4: 0
+    uint64_t c_bda; // m0: xn_f16 | m1: inj_f32    | m2: cur_f16  | m3: ple_emb_f32 | m4: 0
+    uint64_t d_bda; // m0: bout   | m1: 0          | m2: 0        | m3: ple_emb_f16 | m4: bout
+    uint64_t e_bda; // m0: inj    | m1: 0          | m2: 0        | m3: 0           | m4: inj
+    uint mode;
+    uint n;         // m1: 260 or 256
+    float eps;
+    uint _pad;
+} pc;
+
+shared float smem_red[8];
+
+float sigmoid(float x) { return 1.0 / (1.0 + exp(-x)); }
+float silu(float x) { return x / (1.0 + exp(-x)); }
+
+void main() {
+    uint tid  = gl_LocalInvocationID.x;
+    uint sg   = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint tok  = gl_WorkGroupID.y;
+
+    if (pc.mode == 0u) {
+        uint c = gl_WorkGroupID.x; // 0..3
+        uint base_v4 = (tok * 4u + c) * 512u;
+        uint wn_v4_base = c * 512u;
+        Vec4Buf  res_v4 = Vec4Buf(pc.a_bda);
+        Vec4Buf  wn_v4  = Vec4Buf(pc.b_bda);
+        Uvec2Buf xn_u2  = Uvec2Buf(pc.c_bda);
+
+        bool do_comb = (pc.d_bda != 0ul);
+        vec4 w_inj = do_comb ? vec4(2.0 * sigmoid(F32Buf(pc.e_bda).data[tok * 4u + c])) : vec4(0.0);
+        Vec4Buf bout_v4 = Vec4Buf(pc.d_bda);
+        uint b_base_v4 = tok * 512u;
+
+        vec4 v0 = res_v4.data[base_v4 + tid];
+        vec4 v1 = res_v4.data[base_v4 + tid + 256u];
+        if (do_comb) {
+            v0 = fma(w_inj, bout_v4.data[b_base_v4 + tid], v0);
+            v1 = fma(w_inj, bout_v4.data[b_base_v4 + tid + 256u], v1);
+            res_v4.data[base_v4 + tid]        = v0;
+            res_v4.data[base_v4 + tid + 256u] = v1;
+        }
+        float ss = dot(v0, v0) + dot(v1, v1);
+        float sg_ss = subgroupAdd(ss);
+        if (lane == 0u) smem_red[sg] = sg_ss;
+        barrier();
+        if (tid == 0u) {
+            float tot = smem_red[0] + smem_red[1] + smem_red[2] + smem_red[3]
+                      + smem_red[4] + smem_red[5] + smem_red[6] + smem_red[7];
+            smem_red[0] = inversesqrt(tot / 2048.0 + pc.eps);
+        }
+        barrier();
+        vec4 inv_rms = vec4(smem_red[0]);
+        vec4 n0 = v0 * inv_rms * wn_v4.data[wn_v4_base + tid];
+        vec4 n1 = v1 * inv_rms * wn_v4.data[wn_v4_base + tid + 256u];
+        xn_u2.data[base_v4 + tid]        = uvec2(packHalf2x16(n0.xy), packHalf2x16(n0.zw));
+        xn_u2.data[base_v4 + tid + 256u] = uvec2(packHalf2x16(n1.xy), packHalf2x16(n1.zw));
+    } else if (pc.mode == 1u) {
+        // Dispatch (1, B, 1) x 256 threads
+        F32Buf src = F32Buf(pc.a_bda);
+        F16Buf lo  = F16Buf(pc.b_bda);
+        uint row_off = tok * pc.n;
+        float v = src.data[row_off + tid] * 0.25;
+        lo.data[tok * 256u + tid] = float16_t(silu(v));
+        if (tid < 4u && pc.n > 256u) {
+            F32Buf(pc.c_bda).data[tok * 4u + tid] = src.data[row_off + 256u + tid] * 0.25;
+        }
+    } else if (pc.mode == 2u) {
+        // Dispatch (1, B, 1) x 256 threads: 128-bit uvec4 (8 FP16s/thread -> 2048 dims in 1 WG/token!)
+        Uvec4Buf gate_u4 = Uvec4Buf(pc.a_bda);
+        Uvec4Buf xn_u4   = Uvec4Buf(pc.b_bda);
+        uint tbase_u4 = tok * 1024u; // 8192 FP16s = 1024 uvec4s (4 streams x 256 uvec4s)
+        vec4 m0 = vec4(0.0);
+        vec4 m1 = vec4(0.0);
+        for (uint c = 0u; c < 4u; c++) {
+            uint idx = tbase_u4 + c * 256u + tid;
+            uvec4 graw = gate_u4.data[idx];
+            uvec4 xraw = xn_u4.data[idx];
+            vec4 g0 = vec4(unpackHalf2x16(graw.x), unpackHalf2x16(graw.y));
+            vec4 g1 = vec4(unpackHalf2x16(graw.z), unpackHalf2x16(graw.w));
+            vec4 x0 = vec4(unpackHalf2x16(xraw.x), unpackHalf2x16(xraw.y));
+            vec4 x1 = vec4(unpackHalf2x16(xraw.z), unpackHalf2x16(xraw.w));
+            m0 = fma(x0, vec4(sigmoid(g0.x), sigmoid(g0.y), sigmoid(g0.z), sigmoid(g0.w)), m0);
+            m1 = fma(x1, vec4(sigmoid(g1.x), sigmoid(g1.y), sigmoid(g1.z), sigmoid(g1.w)), m1);
+        }
+        m0 *= 0.25;
+        m1 *= 0.25;
+        Uvec4Buf(pc.c_bda).data[tok * 256u + tid] = uvec4(
+            packHalf2x16(m0.xy), packHalf2x16(m0.zw),
+            packHalf2x16(m1.xy), packHalf2x16(m1.zw)
+        );
+    } else if (pc.mode == 3u) {
+        // Dispatch (32, B, 1) x 256 threads -> 8192 elems per token
+        uint gid = gl_WorkGroupID.x * 256u + tid;
+        F32Buf emb = F32Buf(pc.a_bda);
+        F32Buf res = F32Buf(pc.b_bda);
+        res.data[tok * 8192u + gid] = emb.data[tok * 2048u + (gid & 2047u)];
+        if (gid < 2048u && pc.c_bda != 0ul) {
+            F16Buf(pc.d_bda).data[tok * 2048u + gid] = float16_t(F32Buf(pc.c_bda).data[tok * 2048u + gid]);
+        }
+    } else if (pc.mode == 4u) {
+        // Standalone HC Combine: dispatch (32, B, 1)
+        uint gid = gl_WorkGroupID.x * 256u + tid;
+        uint c = gid >> 11;
+        uint d = gid & 2047u;
+        float w_inj = 2.0 * sigmoid(F32Buf(pc.e_bda).data[tok * 4u + c]);
+        F32Buf res = F32Buf(pc.a_bda);
+        uint ridx = tok * 8192u + gid;
+        res.data[ridx] = fma(w_inj, F32Buf(pc.d_bda).data[tok * 2048u + d], res.data[ridx]);
+    }
+}

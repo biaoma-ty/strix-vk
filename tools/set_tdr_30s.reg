@@ -1,0 +1,7 @@
+Windows Registry Editor Version 5.00
+
+; Increase Windows WDDM GPU timeout (TDR) from 2s to 30s for large Batch / Prefill Vulkan dispatches.
+; Double-click as Administrator, then reboot Windows for the driver to pick up the new timeout.
+[HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\GraphicsDrivers]
+"TdrDelay"=dword:0000001e
+"TdrDdiDelay"=dword:0000001e
