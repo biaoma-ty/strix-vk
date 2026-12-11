@@ -803,10 +803,14 @@ impl DualPathEngine {
             let tok = self.active[seq_idx].pending_tok.unwrap();
             let req_id = self.active[seq_idx].req_id;
             let greedy = self.active[seq_idx].params.temperature <= 1e-4;
+            let ctx_rem = self
+                .max_ctx
+                .saturating_sub(self.active[seq_idx].history.len() + 1);
             let rem_budget = self.active[seq_idx]
                 .params
                 .max_tokens
-                .saturating_sub(self.active[seq_idx].generated.len());
+                .saturating_sub(self.active[seq_idx].generated.len())
+                .min(ctx_rem);
 
             if greedy && rem_budget > 1 && self.spec.is_some() {
                 let mtp_synced = self.mtp_owner_req_id == Some(req_id);
