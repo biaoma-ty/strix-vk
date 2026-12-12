@@ -5,16 +5,19 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
 // High-Occupancy 128-Thread (4 Wave32s/WG) Fused DeltaNet Pre-Step!
-//   Dispatch (64, 1, 1) x 128 threads = 256 Wave32s (1 thread = 1 channel, 128-bit vec4 conv_w load!)
+//   - Unified Packed-FP16 uvec2 conv history (1 coalesced 64-bit load + 1 store, matching Path B bit-for-bit!)
+//   - Eliminates all 30 conv_sync.comp dispatches on Path A <-> Path B switching (pure vkCmdCopyBuffer!)
+//   Dispatch (64, 1, 1) x 128 threads = 256 Wave32s
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 layout(buffer_reference, std430, buffer_reference_align = 4)  buffer F32Buf          { float data[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4Buf { vec4 data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8)  buffer Uvec2Buf        { uvec2 data[]; };
 
 layout(push_constant) uniform PushConstants {
     uint64_t qkvz_ba_bda;  // [12288 qkvz | 64 ba] F32
     uint64_t conv_w_bda;   // [4, 8192] F32 -> 1 vec4 per channel!
-    uint64_t conv_hist_bda;// [3, 8192] F32
+    uint64_t conv_hist_bda;// [8192] uvec2 (packed [h0,h1], [h2,0] FP16!)
     uint64_t conv_out_bda; // [8192] F32
     uint64_t dt_bias_bda;  // [32] F32
     uint64_t ssm_a_bda;    // [32] F32
@@ -31,28 +34,25 @@ float softplus(float x) { return (x > 20.0) ? x : log(1.0 + exp(x)); }
 
 void main() {
     uint head = gl_WorkGroupID.x;         // 0..63 (0..15=Q, 16..31=K, 32..63=V)
-    uint tid  = gl_LocalInvocationID.x;   // 0..127 (1 channel/thread!)
+    uint tid  = gl_LocalInvocationID.x;   // 0..127
     uint sg   = gl_SubgroupID;            // 0..3
     uint lane = gl_SubgroupInvocationID;  // 0..31
 
-    F32Buf qkvz = F32Buf(pc.qkvz_ba_bda);
-    Vec4Buf cw  = Vec4Buf(pc.conv_w_bda);
-    F32Buf hist = F32Buf(pc.conv_hist_bda);
-    F32Buf outb = F32Buf(pc.conv_out_bda);
+    F32Buf   qkvz = F32Buf(pc.qkvz_ba_bda);
+    Vec4Buf  cw   = Vec4Buf(pc.conv_w_bda);
+    Uvec2Buf hist = Uvec2Buf(pc.conv_hist_bda);
+    F32Buf   outb = F32Buf(pc.conv_out_bda);
 
     uint ch = head * 128u + tid;
-    uint hbase = ch * 3u;
-    float h0 = hist.data[hbase + 0u];
-    float h1 = hist.data[hbase + 1u];
-    float h2 = hist.data[hbase + 2u];
+    uvec2 hraw = hist.data[ch];
+    vec2 h01 = unpackHalf2x16(hraw.x);
+    vec2 h2p = unpackHalf2x16(hraw.y);
     float x  = qkvz.data[ch];
 
     vec4 w = cw.data[ch];
-    float acc = w.x * h0 + w.y * h1 + w.z * h2 + w.w * x;
+    float acc = dot(w, vec4(h01.x, h01.y, h2p.x, x));
 
-    hist.data[hbase + 0u] = h1;
-    hist.data[hbase + 1u] = h2;
-    hist.data[hbase + 2u] = x;
+    hist.data[ch] = uvec2(packHalf2x16(vec2(h01.y, h2p.x)), packHalf2x16(vec2(x, 0.0)));
 
     float y = silu(acc);
 

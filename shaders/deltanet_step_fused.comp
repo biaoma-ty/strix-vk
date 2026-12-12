@@ -6,13 +6,15 @@
 #extension GL_KHR_shader_subgroup_shuffle : require
 
 // High-Occupancy 16-Wave32 Fused Path A Gated DeltaNet State Update + LDS Gated RMSNorm * sigmoid(z)!
-//   - Dispatch (32, 1, 1) with 512 threads (16 Wave32s/WG) = 512 Wave32s across all 40 CUs!
-//   - Each Wave32 handles just 8 V-rows (4 pairs of 128-bit uvec4 BF16/FP16 streaming -> 4x shorter tail!)
-//   - Stages all 128 outputs in 512B LDS -> immediate RMSNorm(ssm_norm) * sigmoid(z)!
+//   - Specialized by DN_MODE_SPEC (0=FP32, 1=FP16-RTN, 2=BF16-RTN, 3=BF16-SR, 4=INT8-SR)!
+//   - 2x decoupled read-then-write row batching (all 4 rows/lane prefetched in 2 pairs)
+//   - Deterministic per-(step, head, row, lane16) fast shift-xor PRNG matching deltanet_spec_m bit-for-bit!
 layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 0) const uint DN_MODE_SPEC = 3u;
 
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer Vec4Buf  { vec4 data[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer Uvec4Buf { uvec4 data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8)  buffer Uvec2Buf { uvec2 data[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4)  buffer F32Buf   { float data[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4)  readonly buffer U32Buf { uint data[]; };
 
@@ -24,7 +26,7 @@ layout(push_constant) uniform PushConstants {
     uint64_t ssm_norm_bda; // [128] F32
     uint64_t out_bda;      // [4096] F32
     uint64_t meta_bda;     // [pos, step_seed] u32
-    uint mode;             // 0=FP32, 1=FP16-RTN, 2=BF16-RTN, 3=BF16-SR
+    uint mode;             // Kept in PC for ABI compat; DN_MODE_SPEC drives compilation
     uint layer_salt;
     float eps;
     uint _pad;
@@ -33,10 +35,18 @@ layout(push_constant) uniform PushConstants {
 shared float smem_o[128];
 shared float smem_ss[4];
 
-uint pcg_hash(uint v) {
-    uint state = v * 747796405u + 2891336453u;
-    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
-    return (word >> 22u) ^ word;
+uint fast_seed_row(uint seed_base, uint j) {
+    uint x = seed_base ^ (j * 257u);
+    x ^= x >> 16u;
+    x *= 0x7FEB352Du;
+    x ^= x >> 15u;
+    return (x == 0u) ? 0x9E3779B9u : x;
+}
+uint next_rng(inout uint s) {
+    s ^= s << 13u;
+    s ^= s >> 17u;
+    s ^= s << 5u;
+    return s;
 }
 uint f32_to_bf16_rtn(float x) {
     uint u = floatBitsToUint(x);
@@ -61,13 +71,34 @@ uvec2 pack_bf16_rtn_x4(vec4 v) {
         f32_to_bf16_rtn(v.z) | (f32_to_bf16_rtn(v.w) << 16u)
     );
 }
-uvec2 pack_bf16_sr_x4(vec4 v, uint seed) {
-    uint r0 = pcg_hash(seed);
-    uint r1 = pcg_hash(seed ^ 0x9E3779B9u);
+uvec2 pack_bf16_sr_x4(vec4 v, inout uint rng) {
+    uint r0 = next_rng(rng);
+    uint r1 = next_rng(rng);
     return uvec2(
         f32_to_bf16_sr(v.x, r0) | (f32_to_bf16_sr(v.y, r0 >> 16u) << 16u),
         f32_to_bf16_sr(v.z, r1) | (f32_to_bf16_sr(v.w, r1 >> 16u) << 16u)
     );
+}
+vec4 unpack_i8x4(uint u, float sc) {
+    return vec4(
+        float(bitfieldExtract(int(u),  0, 8)),
+        float(bitfieldExtract(int(u),  8, 8)),
+        float(bitfieldExtract(int(u), 16, 8)),
+        float(bitfieldExtract(int(u), 24, 8))
+    ) * sc;
+}
+uint pack_i8x4_sr(vec4 v, float inv_sc, inout uint rng) {
+    uint r0 = next_rng(rng);
+    uint r1 = next_rng(rng);
+    vec4 sv = v * inv_sc;
+    int q0 = clamp(int(floor(sv.x + float(r0 & 0xFFFFu) * (1.0 / 65536.0))), -127, 127);
+    int q1 = clamp(int(floor(sv.y + float(r0 >> 16u)    * (1.0 / 65536.0))), -127, 127);
+    int q2 = clamp(int(floor(sv.z + float(r1 & 0xFFFFu) * (1.0 / 65536.0))), -127, 127);
+    int q3 = clamp(int(floor(sv.w + float(r1 >> 16u)    * (1.0 / 65536.0))), -127, 127);
+    return (uint(q0) & 0xFFu)
+         | ((uint(q1) & 0xFFu) << 8u)
+         | ((uint(q2) & 0xFFu) << 16u)
+         | ((uint(q3) & 0xFFu) << 24u);
 }
 float reduce_half16(float x) {
     x += subgroupShuffleXor(x, 8u);
@@ -76,11 +107,18 @@ float reduce_half16(float x) {
     x += subgroupShuffleXor(x, 1u);
     return x;
 }
+float reduce_max_half16(float x) {
+    x = max(x, subgroupShuffleXor(x, 8u));
+    x = max(x, subgroupShuffleXor(x, 4u));
+    x = max(x, subgroupShuffleXor(x, 2u));
+    x = max(x, subgroupShuffleXor(x, 1u));
+    return x;
+}
 float sigmoid(float x) { return 1.0 / (1.0 + exp(-x)); }
 
 void main() {
     uint head = gl_WorkGroupID.x;         // 0..31
-    uint qk_head = head & 15u;            // exact qwen4exp: head % 16!
+    uint qk_head = head & 15u;
     uint tid = gl_LocalInvocationID.x;    // 0..511
     uint sg = gl_SubgroupID;              // 0..15
     uint lane = gl_SubgroupInvocationID;  // 0..31
@@ -93,26 +131,121 @@ void main() {
     float alpha = gbuf.data[head * 2u + 0u];
     float beta  = gbuf.data[head * 2u + 1u];
     uint v_base = head * 128u;
-    uint row_start = sg * 8u;             // 16 Wave32s x 8 rows = 128 rows!
-    const float q_scale = 0.08838834764831845; // 1 / sqrt(128)
+    uint row_start = sg * 8u;
+    const float q_scale = 0.08838834764831845;
 
-    if (pc.mode == 0u) {
+    if (DN_MODE_SPEC == 0u) {
         uint qk_v4 = qk_head * 32u + lane;
         vec4 k4 = kbuf.data[qk_v4];
         vec4 q4 = qbuf.data[qk_v4];
         Vec4Buf s_f32 = Vec4Buf(pc.state_bda);
         uint head_off = head * (128u * 32u);
 
-        for (uint r = 0u; r < 8u; r++) {
-            uint j = row_start + r;
-            uint s_idx = head_off + j * 32u + lane;
-            vec4 s = s_f32.data[s_idx] * alpha;
-            float v_hat = subgroupAdd(dot(s, k4));
-            float delta = beta * (vbuf.data[v_base + j] - v_hat);
-            vec4 s_new = fma(vec4(delta), k4, s);
-            float o_j = subgroupAdd(dot(s_new, q4)) * q_scale;
-            if (lane == 0u) smem_o[j] = o_j;
-            s_f32.data[s_idx] = s_new;
+        for (uint r = 0u; r < 8u; r += 2u) {
+            uint j0 = row_start + r;
+            uint j1 = j0 + 1u;
+            uint si0 = head_off + j0 * 32u + lane;
+            uint si1 = si0 + 32u;
+            vec4 s0 = s_f32.data[si0] * alpha;
+            vec4 s1 = s_f32.data[si1] * alpha;
+            float v0 = vbuf.data[v_base + j0];
+            float v1 = vbuf.data[v_base + j1];
+
+            float d0 = beta * (v0 - subgroupAdd(dot(s0, k4))); vec4 sn0 = fma(vec4(d0), k4, s0);
+            float o0 = subgroupAdd(dot(sn0, q4)) * q_scale; if (lane == 0u) smem_o[j0] = o0;
+            float d1 = beta * (v1 - subgroupAdd(dot(s1, k4))); vec4 sn1 = fma(vec4(d1), k4, s1);
+            float o1 = subgroupAdd(dot(sn1, q4)) * q_scale; if (lane == 0u) smem_o[j1] = o1;
+
+            s_f32.data[si0] = sn0;
+            s_f32.data[si1] = sn1;
+        }
+    } else if (DN_MODE_SPEC == 4u) {
+        uint lane16 = lane & 15u;
+        uint row_parity = lane >> 4;
+        uint qk_base = qk_head * 32u + lane16 * 2u;
+        vec4 k_lo = kbuf.data[qk_base + 0u];
+        vec4 k_hi = kbuf.data[qk_base + 1u];
+        vec4 q_lo = qbuf.data[qk_base + 0u];
+        vec4 q_hi = qbuf.data[qk_base + 1u];
+
+        Uvec2Buf s_q  = Uvec2Buf(pc.state_bda);
+        F32Buf   s_sc = F32Buf(pc.state_bda + 524288ul);
+        uint head_off = head * (128u * 16u);
+        uint sc_base  = head * 128u;
+        uint step_seed = U32Buf(pc.meta_bda).data[1];
+        uint seed_base = ((step_seed ^ pc.layer_salt) * 2654435761u) ^ (head * 4099u) ^ (lane16 * 131u);
+
+        // Decoupled 4-row read-then-write (all 4 rows/lane in 1 pass!)
+        uint j0 = row_start + 0u + row_parity;
+        uint j1 = j0 + 2u;
+        uint j2 = j0 + 4u;
+        uint j3 = j0 + 6u;
+        uint si0 = head_off + j0 * 16u + lane16;
+        uint si1 = si0 + 32u;
+        uint si2 = si0 + 64u;
+        uint si3 = si0 + 96u;
+
+        uvec2 raw0 = s_q.data[si0], raw1 = s_q.data[si1], raw2 = s_q.data[si2], raw3 = s_q.data[si3];
+        float sc0 = s_sc.data[sc_base + j0] * alpha;
+        float sc1 = s_sc.data[sc_base + j1] * alpha;
+        float sc2 = s_sc.data[sc_base + j2] * alpha;
+        float sc3 = s_sc.data[sc_base + j3] * alpha;
+        float v0 = vbuf.data[v_base + j0], v1 = vbuf.data[v_base + j1], v2 = vbuf.data[v_base + j2], v3 = vbuf.data[v_base + j3];
+
+        uvec2 p0, p1, p2, p3;
+        float nsc0, nsc1, nsc2, nsc3;
+        {
+            vec4 sl = unpack_i8x4(raw0.x, sc0), sh = unpack_i8x4(raw0.y, sc0);
+            float d = beta * (v0 - reduce_half16(dot(sl, k_lo) + dot(sh, k_hi)));
+            sl = fma(vec4(d), k_lo, sl); sh = fma(vec4(d), k_hi, sh);
+            float o = reduce_half16(dot(sl, q_lo) + dot(sh, q_hi)) * q_scale;
+            if (lane16 == 0u) smem_o[j0] = o;
+            vec4 al = abs(sl), ah = abs(sh);
+            float rmax = reduce_max_half16(max(max(max(al.x, al.y), max(al.z, al.w)), max(max(ah.x, ah.y), max(ah.z, ah.w))));
+            nsc0 = rmax * (1.0 / 127.0); float inv = (rmax > 1e-30) ? (127.0 / rmax) : 0.0;
+            uint rng = fast_seed_row(seed_base, j0);
+            p0 = uvec2(pack_i8x4_sr(sl, inv, rng), pack_i8x4_sr(sh, inv, rng));
+        }
+        {
+            vec4 sl = unpack_i8x4(raw1.x, sc1), sh = unpack_i8x4(raw1.y, sc1);
+            float d = beta * (v1 - reduce_half16(dot(sl, k_lo) + dot(sh, k_hi)));
+            sl = fma(vec4(d), k_lo, sl); sh = fma(vec4(d), k_hi, sh);
+            float o = reduce_half16(dot(sl, q_lo) + dot(sh, q_hi)) * q_scale;
+            if (lane16 == 0u) smem_o[j1] = o;
+            vec4 al = abs(sl), ah = abs(sh);
+            float rmax = reduce_max_half16(max(max(max(al.x, al.y), max(al.z, al.w)), max(max(ah.x, ah.y), max(ah.z, ah.w))));
+            nsc1 = rmax * (1.0 / 127.0); float inv = (rmax > 1e-30) ? (127.0 / rmax) : 0.0;
+            uint rng = fast_seed_row(seed_base, j1);
+            p1 = uvec2(pack_i8x4_sr(sl, inv, rng), pack_i8x4_sr(sh, inv, rng));
+        }
+        {
+            vec4 sl = unpack_i8x4(raw2.x, sc2), sh = unpack_i8x4(raw2.y, sc2);
+            float d = beta * (v2 - reduce_half16(dot(sl, k_lo) + dot(sh, k_hi)));
+            sl = fma(vec4(d), k_lo, sl); sh = fma(vec4(d), k_hi, sh);
+            float o = reduce_half16(dot(sl, q_lo) + dot(sh, q_hi)) * q_scale;
+            if (lane16 == 0u) smem_o[j2] = o;
+            vec4 al = abs(sl), ah = abs(sh);
+            float rmax = reduce_max_half16(max(max(max(al.x, al.y), max(al.z, al.w)), max(max(ah.x, ah.y), max(ah.z, ah.w))));
+            nsc2 = rmax * (1.0 / 127.0); float inv = (rmax > 1e-30) ? (127.0 / rmax) : 0.0;
+            uint rng = fast_seed_row(seed_base, j2);
+            p2 = uvec2(pack_i8x4_sr(sl, inv, rng), pack_i8x4_sr(sh, inv, rng));
+        }
+        {
+            vec4 sl = unpack_i8x4(raw3.x, sc3), sh = unpack_i8x4(raw3.y, sc3);
+            float d = beta * (v3 - reduce_half16(dot(sl, k_lo) + dot(sh, k_hi)));
+            sl = fma(vec4(d), k_lo, sl); sh = fma(vec4(d), k_hi, sh);
+            float o = reduce_half16(dot(sl, q_lo) + dot(sh, q_hi)) * q_scale;
+            if (lane16 == 0u) smem_o[j3] = o;
+            vec4 al = abs(sl), ah = abs(sh);
+            float rmax = reduce_max_half16(max(max(max(al.x, al.y), max(al.z, al.w)), max(max(ah.x, ah.y), max(ah.z, ah.w))));
+            nsc3 = rmax * (1.0 / 127.0); float inv = (rmax > 1e-30) ? (127.0 / rmax) : 0.0;
+            uint rng = fast_seed_row(seed_base, j3);
+            p3 = uvec2(pack_i8x4_sr(sl, inv, rng), pack_i8x4_sr(sh, inv, rng));
+        }
+        s_q.data[si0] = p0; s_q.data[si1] = p1; s_q.data[si2] = p2; s_q.data[si3] = p3;
+        if (lane16 == 0u) {
+            s_sc.data[sc_base + j0] = nsc0; s_sc.data[sc_base + j1] = nsc1;
+            s_sc.data[sc_base + j2] = nsc2; s_sc.data[sc_base + j3] = nsc3;
         }
     } else {
         uint lane16 = lane & 15u;
@@ -128,44 +261,67 @@ void main() {
         uint step_seed = U32Buf(pc.meta_bda).data[1];
         uint seed_base = ((step_seed ^ pc.layer_salt) * 2654435761u) ^ (head * 4099u) ^ (lane16 * 131u);
 
-        for (uint r = 0u; r < 8u; r += 2u) {
-            uint j = row_start + r + row_parity;
-            uint s_idx = head_off + j * 16u + lane16;
-            uvec4 raw = s_16.data[s_idx];
-            vec4 s_lo, s_hi;
-            if (pc.mode == 1u) {
-                s_lo = vec4(unpackHalf2x16(raw.x), unpackHalf2x16(raw.y));
-                s_hi = vec4(unpackHalf2x16(raw.z), unpackHalf2x16(raw.w));
-            } else {
-                s_lo = unpack_bf16_x4(raw.xy);
-                s_hi = unpack_bf16_x4(raw.zw);
-            }
-            s_lo *= alpha;
-            s_hi *= alpha;
-            float v_hat = reduce_half16(dot(s_lo, k_lo) + dot(s_hi, k_hi));
-            float delta = beta * (vbuf.data[v_base + j] - v_hat);
-            vec4 sn_lo = fma(vec4(delta), k_lo, s_lo);
-            vec4 sn_hi = fma(vec4(delta), k_hi, s_hi);
-            float o_j = reduce_half16(dot(sn_lo, q_lo) + dot(sn_hi, q_hi)) * q_scale;
-            if (lane16 == 0u) smem_o[j] = o_j;
+        // Decoupled 4-row read-then-write (all 4 rows/lane in 1 straight-line burst -> 0 loop overhead!)
+        uint j0 = row_start + 0u + row_parity;
+        uint j1 = j0 + 2u;
+        uint j2 = j0 + 4u;
+        uint j3 = j0 + 6u;
+        uint si0 = head_off + j0 * 16u + lane16;
+        uint si1 = si0 + 32u;
+        uint si2 = si0 + 64u;
+        uint si3 = si0 + 96u;
 
-            uvec4 packed;
-            if (pc.mode == 1u) {
-                packed = uvec4(
-                    packHalf2x16(sn_lo.xy), packHalf2x16(sn_lo.zw),
-                    packHalf2x16(sn_hi.xy), packHalf2x16(sn_hi.zw)
-                );
-            } else if (pc.mode == 2u) {
-                packed = uvec4(pack_bf16_rtn_x4(sn_lo), pack_bf16_rtn_x4(sn_hi));
-            } else {
-                uint sd = seed_base ^ (j * 257u);
-                packed = uvec4(pack_bf16_sr_x4(sn_lo, sd), pack_bf16_sr_x4(sn_hi, sd ^ 0x517CC1B7u));
-            }
-            s_16.data[s_idx] = packed;
+        uvec4 raw0 = s_16.data[si0], raw1 = s_16.data[si1], raw2 = s_16.data[si2], raw3 = s_16.data[si3];
+        float v0 = vbuf.data[v_base + j0], v1 = vbuf.data[v_base + j1], v2 = vbuf.data[v_base + j2], v3 = vbuf.data[v_base + j3];
+
+        uvec4 p0, p1, p2, p3;
+        {
+            vec4 sl = (DN_MODE_SPEC == 1u) ? vec4(unpackHalf2x16(raw0.x), unpackHalf2x16(raw0.y)) * alpha : unpack_bf16_x4(raw0.xy) * alpha;
+            vec4 sh = (DN_MODE_SPEC == 1u) ? vec4(unpackHalf2x16(raw0.z), unpackHalf2x16(raw0.w)) * alpha : unpack_bf16_x4(raw0.zw) * alpha;
+            float d = beta * (v0 - reduce_half16(dot(sl, k_lo) + dot(sh, k_hi)));
+            sl = fma(vec4(d), k_lo, sl); sh = fma(vec4(d), k_hi, sh);
+            float o = reduce_half16(dot(sl, q_lo) + dot(sh, q_hi)) * q_scale;
+            if (lane16 == 0u) smem_o[j0] = o;
+            if (DN_MODE_SPEC == 1u)      p0 = uvec4(packHalf2x16(sl.xy), packHalf2x16(sl.zw), packHalf2x16(sh.xy), packHalf2x16(sh.zw));
+            else if (DN_MODE_SPEC == 2u) p0 = uvec4(pack_bf16_rtn_x4(sl), pack_bf16_rtn_x4(sh));
+            else { uint rng = fast_seed_row(seed_base, j0); p0 = uvec4(pack_bf16_sr_x4(sl, rng), pack_bf16_sr_x4(sh, rng)); }
         }
+        {
+            vec4 sl = (DN_MODE_SPEC == 1u) ? vec4(unpackHalf2x16(raw1.x), unpackHalf2x16(raw1.y)) * alpha : unpack_bf16_x4(raw1.xy) * alpha;
+            vec4 sh = (DN_MODE_SPEC == 1u) ? vec4(unpackHalf2x16(raw1.z), unpackHalf2x16(raw1.w)) * alpha : unpack_bf16_x4(raw1.zw) * alpha;
+            float d = beta * (v1 - reduce_half16(dot(sl, k_lo) + dot(sh, k_hi)));
+            sl = fma(vec4(d), k_lo, sl); sh = fma(vec4(d), k_hi, sh);
+            float o = reduce_half16(dot(sl, q_lo) + dot(sh, q_hi)) * q_scale;
+            if (lane16 == 0u) smem_o[j1] = o;
+            if (DN_MODE_SPEC == 1u)      p1 = uvec4(packHalf2x16(sl.xy), packHalf2x16(sl.zw), packHalf2x16(sh.xy), packHalf2x16(sh.zw));
+            else if (DN_MODE_SPEC == 2u) p1 = uvec4(pack_bf16_rtn_x4(sl), pack_bf16_rtn_x4(sh));
+            else { uint rng = fast_seed_row(seed_base, j1); p1 = uvec4(pack_bf16_sr_x4(sl, rng), pack_bf16_sr_x4(sh, rng)); }
+        }
+        {
+            vec4 sl = (DN_MODE_SPEC == 1u) ? vec4(unpackHalf2x16(raw2.x), unpackHalf2x16(raw2.y)) * alpha : unpack_bf16_x4(raw2.xy) * alpha;
+            vec4 sh = (DN_MODE_SPEC == 1u) ? vec4(unpackHalf2x16(raw2.z), unpackHalf2x16(raw2.w)) * alpha : unpack_bf16_x4(raw2.zw) * alpha;
+            float d = beta * (v2 - reduce_half16(dot(sl, k_lo) + dot(sh, k_hi)));
+            sl = fma(vec4(d), k_lo, sl); sh = fma(vec4(d), k_hi, sh);
+            float o = reduce_half16(dot(sl, q_lo) + dot(sh, q_hi)) * q_scale;
+            if (lane16 == 0u) smem_o[j2] = o;
+            if (DN_MODE_SPEC == 1u)      p2 = uvec4(packHalf2x16(sl.xy), packHalf2x16(sl.zw), packHalf2x16(sh.xy), packHalf2x16(sh.zw));
+            else if (DN_MODE_SPEC == 2u) p2 = uvec4(pack_bf16_rtn_x4(sl), pack_bf16_rtn_x4(sh));
+            else { uint rng = fast_seed_row(seed_base, j2); p2 = uvec4(pack_bf16_sr_x4(sl, rng), pack_bf16_sr_x4(sh, rng)); }
+        }
+        {
+            vec4 sl = (DN_MODE_SPEC == 1u) ? vec4(unpackHalf2x16(raw3.x), unpackHalf2x16(raw3.y)) * alpha : unpack_bf16_x4(raw3.xy) * alpha;
+            vec4 sh = (DN_MODE_SPEC == 1u) ? vec4(unpackHalf2x16(raw3.z), unpackHalf2x16(raw3.w)) * alpha : unpack_bf16_x4(raw3.zw) * alpha;
+            float d = beta * (v3 - reduce_half16(dot(sl, k_lo) + dot(sh, k_hi)));
+            sl = fma(vec4(d), k_lo, sl); sh = fma(vec4(d), k_hi, sh);
+            float o = reduce_half16(dot(sl, q_lo) + dot(sh, q_hi)) * q_scale;
+            if (lane16 == 0u) smem_o[j3] = o;
+            if (DN_MODE_SPEC == 1u)      p3 = uvec4(packHalf2x16(sl.xy), packHalf2x16(sl.zw), packHalf2x16(sh.xy), packHalf2x16(sh.zw));
+            else if (DN_MODE_SPEC == 2u) p3 = uvec4(pack_bf16_rtn_x4(sl), pack_bf16_rtn_x4(sh));
+            else { uint rng = fast_seed_row(seed_base, j3); p3 = uvec4(pack_bf16_sr_x4(sl, rng), pack_bf16_sr_x4(sh, rng)); }
+        }
+        s_16.data[si0] = p0; s_16.data[si1] = p1; s_16.data[si2] = p2; s_16.data[si3] = p3;
     }
 
-    // Uniform-control-flow LDS Gated RMSNorm * sigmoid(z)!
     barrier();
     if (tid < 128u) {
         float o = smem_o[tid];

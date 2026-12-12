@@ -146,10 +146,14 @@ impl UmaAllocator {
 
         let mut flags_info =
             vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
-        let alloc_info = vk::MemoryAllocateInfo::default()
+        let mut prio_info = vk::MemoryPriorityAllocateInfoEXT::default().priority(1.0);
+        let mut alloc_info = vk::MemoryAllocateInfo::default()
             .allocation_size(req.size)
             .memory_type_index(mem_type)
             .push_next(&mut flags_info);
+        if ctx.summary.has_memory_priority && mem_type == self.zero_copy_mem_type {
+            alloc_info = alloc_info.push_next(&mut prio_info);
+        }
 
         let memory = match unsafe { ctx.device.allocate_memory(&alloc_info, None) } {
             Ok(m) => m,

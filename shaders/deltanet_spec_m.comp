@@ -6,14 +6,15 @@
 #extension GL_KHR_shader_subgroup_shuffle : require
 
 // Fused 16-Wave32 (512 threads/WG, 512 Wave32s total) Bit-Exact Multi-Token DeltaNet Roll + LDS Gated RMSNorm!
-//   - Dispatch (32, 1, 1) x 512 threads (identical occupancy to Path A deltanet_step_fused.comp!)
-//   - Reads S_src ONCE into VGPRs (only 4 pairs/lane = zero spill!), rolls M (1..5) tokens with exact
-//     per-step BF16-SR/RTN/FP16 quantization, writes S_dst ONCE, AND fuses per-token RMSNorm * ssm_norm * sigmoid(z)
-//     in 2.5 KiB LDS! Eliminates 30 dispatches + 30 full GPU barriers + 30 gdn_raw DRAM round-trips!
+//   - Specialized by DN_MODE_SPEC (0=FP32, 1=FP16-RTN, 2=BF16-RTN, 3=BF16-SR, 4=INT8-SR)!
+//   - Dynamic GPU `meta_bda` (when != 0, reads pos0 from U32Buf(meta_bda).data[0] for static Verify CBs!)
+//   - Deterministic fast shift-xor PRNG matching Path A deltanet_step_fused.comp bit-for-bit!
 layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 0) const uint DN_MODE_SPEC = 3u;
 
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer Vec4Buf  { vec4 data[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer Uvec4Buf { uvec4 data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8)  buffer Uvec2Buf { uvec2 data[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4)  buffer F32Buf   { float data[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4)  readonly buffer U32Buf { uint data[]; };
 
@@ -27,7 +28,7 @@ layout(push_constant) uniform PushConstants {
     uint64_t meta_bda;     // optional SpecMeta[16] u32: [0]=pos0, [5]=n_acc (when out_bda==0 -> conditional partial!)
     uint m;                // 1..5
     uint pos0;
-    uint dn_mode;          // 0=FP32, 1=FP16, 2=BF16-RTN, 3=BF16-SR
+    uint dn_mode;          // Kept in PC for ABI compat; DN_MODE_SPEC drives compilation
     uint layer_salt;
     float eps;
     uint _pad;
@@ -36,10 +37,18 @@ layout(push_constant) uniform PushConstants {
 shared float smem_o[5][128];
 shared float smem_ss[4];
 
-uint pcg_hash(uint v) {
-    uint state = v * 747796405u + 2891336453u;
-    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
-    return (word >> 22u) ^ word;
+uint fast_seed_row(uint seed_base, uint j) {
+    uint x = seed_base ^ (j * 257u);
+    x ^= x >> 16u;
+    x *= 0x7FEB352Du;
+    x ^= x >> 15u;
+    return (x == 0u) ? 0x9E3779B9u : x;
+}
+uint next_rng(inout uint s) {
+    s ^= s << 13u;
+    s ^= s >> 17u;
+    s ^= s << 5u;
+    return s;
 }
 uint f32_to_bf16_rtn(float x) {
     uint u = floatBitsToUint(x);
@@ -64,19 +73,47 @@ uvec2 pack_bf16_rtn_x4(vec4 v) {
         f32_to_bf16_rtn(v.z) | (f32_to_bf16_rtn(v.w) << 16u)
     );
 }
-uvec2 pack_bf16_sr_x4(vec4 v, uint seed) {
-    uint r0 = pcg_hash(seed);
-    uint r1 = pcg_hash(seed ^ 0x9E3779B9u);
+uvec2 pack_bf16_sr_x4(vec4 v, inout uint rng) {
+    uint r0 = next_rng(rng);
+    uint r1 = next_rng(rng);
     return uvec2(
         f32_to_bf16_sr(v.x, r0) | (f32_to_bf16_sr(v.y, r0 >> 16u) << 16u),
         f32_to_bf16_sr(v.z, r1) | (f32_to_bf16_sr(v.w, r1 >> 16u) << 16u)
     );
+}
+vec4 unpack_i8x4(uint u, float sc) {
+    return vec4(
+        float(bitfieldExtract(int(u),  0, 8)),
+        float(bitfieldExtract(int(u),  8, 8)),
+        float(bitfieldExtract(int(u), 16, 8)),
+        float(bitfieldExtract(int(u), 24, 8))
+    ) * sc;
+}
+uint pack_i8x4_sr(vec4 v, float inv_sc, inout uint rng) {
+    uint r0 = next_rng(rng);
+    uint r1 = next_rng(rng);
+    vec4 sv = v * inv_sc;
+    int q0 = clamp(int(floor(sv.x + float(r0 & 0xFFFFu) * (1.0 / 65536.0))), -127, 127);
+    int q1 = clamp(int(floor(sv.y + float(r0 >> 16u)    * (1.0 / 65536.0))), -127, 127);
+    int q2 = clamp(int(floor(sv.z + float(r1 & 0xFFFFu) * (1.0 / 65536.0))), -127, 127);
+    int q3 = clamp(int(floor(sv.w + float(r1 >> 16u)    * (1.0 / 65536.0))), -127, 127);
+    return (uint(q0) & 0xFFu)
+         | ((uint(q1) & 0xFFu) << 8u)
+         | ((uint(q2) & 0xFFu) << 16u)
+         | ((uint(q3) & 0xFFu) << 24u);
 }
 float reduce_half16(float x) {
     x += subgroupShuffleXor(x, 8u);
     x += subgroupShuffleXor(x, 4u);
     x += subgroupShuffleXor(x, 2u);
     x += subgroupShuffleXor(x, 1u);
+    return x;
+}
+float reduce_max_half16(float x) {
+    x = max(x, subgroupShuffleXor(x, 8u));
+    x = max(x, subgroupShuffleXor(x, 4u));
+    x = max(x, subgroupShuffleXor(x, 2u));
+    x = max(x, subgroupShuffleXor(x, 1u));
     return x;
 }
 float sigmoid(float x) { return 1.0 / (1.0 + exp(-x)); }
@@ -102,7 +139,7 @@ void main() {
         eff_m = n_acc;
     }
 
-    if (pc.dn_mode == 0u) {
+    if (DN_MODE_SPEC == 0u) {
         Vec4Buf s_src = Vec4Buf(pc.s_src_bda);
         Vec4Buf s_dst = Vec4Buf(pc.s_dst_bda);
         uint head_off = head * (128u * 32u);
@@ -129,6 +166,75 @@ void main() {
             }
         }
         for (uint r = 0u; r < 8u; r++) s_dst.data[head_off + (row_start + r) * 32u + lane] = s[r];
+    } else if (DN_MODE_SPEC == 4u) {
+        // INT8-SR: [524288 B i8 quants | 16384 B F32 row scales] — bit-exact with deltanet_step_fused!
+        uint lane16     = lane & 15u;
+        uint row_parity = lane >> 4;
+        Uvec2Buf s_src_q  = Uvec2Buf(pc.s_src_bda);
+        F32Buf   s_src_sc = F32Buf(pc.s_src_bda + 524288ul);
+        Uvec2Buf s_dst_q  = Uvec2Buf(pc.s_dst_bda);
+        F32Buf   s_dst_sc = F32Buf(pc.s_dst_bda + 524288ul);
+        uint head_off = head * (128u * 16u);
+        uint sc_base  = head * 128u;
+
+        uint j0 = row_start + 0u + row_parity;
+        uint j1 = j0 + 2u;
+        uint j2 = j0 + 4u;
+        uint j3 = j0 + 6u;
+        uvec2 pk0 = s_src_q.data[head_off + j0 * 16u + lane16];
+        uvec2 pk1 = s_src_q.data[head_off + j1 * 16u + lane16];
+        uvec2 pk2 = s_src_q.data[head_off + j2 * 16u + lane16];
+        uvec2 pk3 = s_src_q.data[head_off + j3 * 16u + lane16];
+        float sc0 = s_src_sc.data[sc_base + j0];
+        float sc1 = s_src_sc.data[sc_base + j1];
+        float sc2 = s_src_sc.data[sc_base + j2];
+        float sc3 = s_src_sc.data[sc_base + j3];
+
+        #define ROLL_ROW_I8(PK, SC, J) \
+            { \
+                float sa = SC * alpha; \
+                vec4 sl = unpack_i8x4(PK.x, sa), sh = unpack_i8x4(PK.y, sa); \
+                float d = beta * (vbuf.data[v_base + J] - reduce_half16(dot(sl, k_lo) + dot(sh, k_hi))); \
+                sl = fma(vec4(d), k_lo, sl); sh = fma(vec4(d), k_hi, sh); \
+                if (write_o) { \
+                    float o_j = reduce_half16(dot(sl, q_lo) + dot(sh, q_hi)) * q_scale; \
+                    if (lane16 == 0u) smem_o[t][J] = o_j; \
+                } \
+                vec4 al = abs(sl), ah = abs(sh); \
+                float rmax = reduce_max_half16(max(max(max(al.x, al.y), max(al.z, al.w)), max(max(ah.x, ah.y), max(ah.z, ah.w)))); \
+                SC = rmax * (1.0 / 127.0); float inv = (rmax > 1e-30) ? (127.0 / rmax) : 0.0; \
+                uint rng = fast_seed_row(seed_base, J); \
+                PK = uvec2(pack_i8x4_sr(sl, inv, rng), pack_i8x4_sr(sh, inv, rng)); \
+            }
+
+        for (uint t = 0u; t < eff_m; t++) {
+            float alpha = gbuf.data[t * 64u + head * 2u + 0u];
+            float beta  = gbuf.data[t * 64u + head * 2u + 1u];
+            uint cv4 = t * 2048u;
+            uint qb  = cv4 + qk_head * 32u + lane16 * 2u;
+            uint kb  = cv4 + 512u + qk_head * 32u + lane16 * 2u;
+            vec4 q_lo = qkbuf.data[qb + 0u]; vec4 q_hi = qkbuf.data[qb + 1u];
+            vec4 k_lo = qkbuf.data[kb + 0u]; vec4 k_hi = qkbuf.data[kb + 1u];
+            uint v_base = t * 8192u + 4096u + head * 128u;
+            uint step_seed = (eff_pos0 + t) + 1u;
+            uint seed_base = ((step_seed ^ pc.layer_salt) * 2654435761u) ^ (head * 4099u) ^ (lane16 * 131u);
+
+            ROLL_ROW_I8(pk0, sc0, j0)
+            ROLL_ROW_I8(pk1, sc1, j1)
+            ROLL_ROW_I8(pk2, sc2, j2)
+            ROLL_ROW_I8(pk3, sc3, j3)
+        }
+
+        s_dst_q.data[head_off + j0 * 16u + lane16] = pk0;
+        s_dst_q.data[head_off + j1 * 16u + lane16] = pk1;
+        s_dst_q.data[head_off + j2 * 16u + lane16] = pk2;
+        s_dst_q.data[head_off + j3 * 16u + lane16] = pk3;
+        if (lane16 == 0u) {
+            s_dst_sc.data[sc_base + j0] = sc0;
+            s_dst_sc.data[sc_base + j1] = sc1;
+            s_dst_sc.data[sc_base + j2] = sc2;
+            s_dst_sc.data[sc_base + j3] = sc3;
+        }
     } else {
         uint lane16     = lane & 15u;
         uint row_parity = lane >> 4;
@@ -147,7 +253,7 @@ void main() {
         pk1 = s_src.data[head_off + j1 * 16u + lane16];
         pk2 = s_src.data[head_off + j2 * 16u + lane16];
         pk3 = s_src.data[head_off + j3 * 16u + lane16];
-        if (pc.dn_mode == 1u) {
+        if (DN_MODE_SPEC == 1u) {
             sl0 = vec4(unpackHalf2x16(pk0.x), unpackHalf2x16(pk0.y)); sh0 = vec4(unpackHalf2x16(pk0.z), unpackHalf2x16(pk0.w));
             sl1 = vec4(unpackHalf2x16(pk1.x), unpackHalf2x16(pk1.y)); sh1 = vec4(unpackHalf2x16(pk1.z), unpackHalf2x16(pk1.w));
             sl2 = vec4(unpackHalf2x16(pk2.x), unpackHalf2x16(pk2.y)); sh2 = vec4(unpackHalf2x16(pk2.z), unpackHalf2x16(pk2.w));
@@ -168,15 +274,15 @@ void main() {
                     float o_j = reduce_half16(dot(SL, q_lo) + dot(SH, q_hi)) * q_scale; \
                     if (lane16 == 0u) smem_o[t][J] = o_j; \
                 } \
-                if (pc.dn_mode == 1u) { \
+                if (DN_MODE_SPEC == 1u) { \
                     PK = uvec4(packHalf2x16(SL.xy), packHalf2x16(SL.zw), packHalf2x16(SH.xy), packHalf2x16(SH.zw)); \
                     if (t + 1u < eff_m) { SL = vec4(unpackHalf2x16(PK.x), unpackHalf2x16(PK.y)); SH = vec4(unpackHalf2x16(PK.z), unpackHalf2x16(PK.w)); } \
-                } else if (pc.dn_mode == 2u) { \
+                } else if (DN_MODE_SPEC == 2u) { \
                     PK = uvec4(pack_bf16_rtn_x4(SL), pack_bf16_rtn_x4(SH)); \
                     if (t + 1u < eff_m) { SL = unpack_bf16_x4(PK.xy); SH = unpack_bf16_x4(PK.zw); } \
                 } else { \
-                    uint sd = seed_base ^ (J * 257u); \
-                    PK = uvec4(pack_bf16_sr_x4(SL, sd), pack_bf16_sr_x4(SH, sd ^ 0x517CC1B7u)); \
+                    uint rng = fast_seed_row(seed_base, J); \
+                    PK = uvec4(pack_bf16_sr_x4(SL, rng), pack_bf16_sr_x4(SH, rng)); \
                     if (t + 1u < eff_m) { SL = unpack_bf16_x4(PK.xy); SH = unpack_bf16_x4(PK.zw); } \
                 } \
             }
@@ -208,8 +314,6 @@ void main() {
     if (!write_o) return;
     barrier();
 
-    // Fused Gated RMSNorm * sigmoid(z) for all M tokens directly from LDS! (Zero extra dispatch/barrier!)
-    // Note: outer loop & barrier() MUST stay in uniform control flow for all 512 threads!
     float w = 0.0;
     if (tid < 128u) {
         w = F32Buf(pc.ssm_norm_bda).data[tid];

@@ -3,7 +3,7 @@ use ash::vk;
 use std::collections::HashMap;
 use std::time::Instant;
 
-use crate::model::path_b::{PagedStatePool, KV_PAGE_SIZE};
+use crate::model::path_b::{deltanet_layer_stride, PagedStatePool, KV_PAGE_SIZE};
 use crate::vk::allocator::UmaBuffer;
 use crate::vk::{GpuProfiler, UmaAllocator, VkContext};
 
@@ -70,8 +70,7 @@ impl PrefixStateCache {
         deltanet_mode: u32,
     ) -> Result<Self> {
         let t0 = Instant::now();
-        let dn_elem_bytes = if deltanet_mode == 0 { 4u64 } else { 2u64 };
-        let dn_stride = 32 * 128 * 128 * dn_elem_bytes;
+        let dn_stride = deltanet_layer_stride(deltanet_mode) as u64;
         let cap = max_entries.max(1);
 
         let mut dn_states = Vec::with_capacity(n_dn_layers);
@@ -198,8 +197,8 @@ impl PrefixStateCache {
         }
     }
 
-    /// Snapshot `slot_id`'s recurrent state (30L DeltaNet + 30L Conv + 1L PLE) and refcount-retain
-    /// its first `prefix_tokens.len() / 16` QSA KV pages into the Prefix State Cache.
+    /// Snapshot `slot_id`'s recurrent state (30L DeltaNet + 30L Conv + 1L PLE + `last_res_hc`) and
+    /// refcount-retain its first `prefix_tokens.len() / 16` QSA+MTP KV pages into the Prefix State Cache.
     /// `prefix_tokens.len()` MUST be a positive multiple of `KV_PAGE_SIZE` (16).
     pub fn insert_from_slot(
         &mut self,

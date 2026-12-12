@@ -1,22 +1,24 @@
 #version 460
 #extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
 // Path B Fast Packed-FP16 Batched & Paged DeltaNet Pre-Step!
-//   - Stores 3-step conv history packed in ONE 64-bit uvec2 (4x FP16) per channel:
-//     1 coalesced load + 1 coalesced store instead of 6 scalar F32 ops (2.5x faster, 1.5x less RAM!)
+//   - Reads qkvz_ba directly as FP16 ([B, 12352] FP16 -> halves DRAM traffic across 30L!)
+//   - Stores 3-step conv history packed in ONE 64-bit uvec2 (4x FP16) per channel
 //   - Dispatch (64, B, 1) x 128 threads
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 layout(buffer_reference, std430, buffer_reference_align = 4)  buffer F32Buf          { float data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2)  readonly buffer F16Buf  { float16_t data[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4Buf { vec4 data[]; };
 layout(buffer_reference, std430, buffer_reference_align = 8)  buffer Uvec2Buf        { uvec2 data[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4)  readonly buffer U32Buf  { uint data[]; };
 
 layout(push_constant) uniform PushConstants {
-    uint64_t qkvz_ba_bda;   // [B or 2*B, 12352] F32
+    uint64_t qkvz_ba_bda;   // [B or 2*B, 12352] FP16!
     uint64_t conv_w_bda;    // [4, 8192] F32 (1 vec4/ch)
     uint64_t conv_hist_bda; // [max_slots, 8192] uvec2 (packed [h0,h1], [h2,0] FP16!)
     uint64_t conv_out_bda;  // [B or 2*B, 8192] F32
@@ -42,7 +44,7 @@ void main() {
     uint sg   = gl_SubgroupID;
     uint lane = gl_SubgroupInvocationID;
 
-    F32Buf   qkvz = F32Buf(pc.qkvz_ba_bda);
+    F16Buf   qkvz = F16Buf(pc.qkvz_ba_bda);
     Vec4Buf  cw   = Vec4Buf(pc.conv_w_bda);
     Uvec2Buf hist = Uvec2Buf(pc.conv_hist_bda);
     F32Buf   outb = F32Buf(pc.conv_out_bda);
@@ -61,8 +63,8 @@ void main() {
         uvec2 hraw = hist.data[hidx];
         vec2 h01 = unpackHalf2x16(hraw.x);
         vec2 h2p = unpackHalf2x16(hraw.y);
-        float x0 = qkvz.data[tok0 * 12352u + ch];
-        float x1 = qkvz.data[tok1 * 12352u + ch];
+        float x0 = float(qkvz.data[tok0 * 12352u + ch]);
+        float x1 = float(qkvz.data[tok1 * 12352u + ch]);
         vec4  w  = cw.data[ch];
 
         float acc0 = dot(w, vec4(h01.x, h01.y, h2p.x, x0));
@@ -92,13 +94,13 @@ void main() {
             float sa  = F32Buf(pc.ssm_a_bda).data[h];
             F32Buf gout = F32Buf(pc.gate_out_bda);
 
-            float beta0  = sigmoid(qkvz.data[tok0 * 12352u + 12288u + h]);
-            float a_raw0 = qkvz.data[tok0 * 12352u + 12288u + 32u + h];
+            float beta0  = sigmoid(float(qkvz.data[tok0 * 12352u + 12288u + h]));
+            float a_raw0 = float(qkvz.data[tok0 * 12352u + 12288u + 32u + h]);
             gout.data[tok0 * 64u + h * 2u + 0u] = exp(softplus(a_raw0 + dtb) * sa);
             gout.data[tok0 * 64u + h * 2u + 1u] = beta0;
 
-            float beta1  = sigmoid(qkvz.data[tok1 * 12352u + 12288u + h]);
-            float a_raw1 = qkvz.data[tok1 * 12352u + 12288u + 32u + h];
+            float beta1  = sigmoid(float(qkvz.data[tok1 * 12352u + 12288u + h]));
+            float a_raw1 = float(qkvz.data[tok1 * 12352u + 12288u + 32u + h]);
             gout.data[tok1 * 64u + h * 2u + 0u] = exp(softplus(a_raw1 + dtb) * sa);
             gout.data[tok1 * 64u + h * 2u + 1u] = beta1;
         }
@@ -116,7 +118,7 @@ void main() {
     uvec2 hraw = hist.data[hidx];
     vec2 h01 = unpackHalf2x16(hraw.x);
     vec2 h2p = unpackHalf2x16(hraw.y);
-    float x  = qkvz.data[qkvz_base + ch];
+    float x  = float(qkvz.data[qkvz_base + ch]);
 
     vec4 w = cw.data[ch];
     float acc = dot(w, vec4(h01.x, h01.y, h2p.x, x));
@@ -133,8 +135,8 @@ void main() {
         y *= inv_l2;
     } else if (tid == 0u) {
         uint h = head - 32u;
-        float beta  = sigmoid(qkvz.data[qkvz_base + 12288u + h]);
-        float a_raw = qkvz.data[qkvz_base + 12288u + 32u + h];
+        float beta  = sigmoid(float(qkvz.data[qkvz_base + 12288u + h]));
+        float a_raw = float(qkvz.data[qkvz_base + 12288u + 32u + h]);
         float g_log = softplus(a_raw + F32Buf(pc.dt_bias_bda).data[h]) * F32Buf(pc.ssm_a_bda).data[h];
         F32Buf gout = F32Buf(pc.gate_out_bda);
         gout.data[tok * 64u + h * 2u + 0u] = exp(g_log);

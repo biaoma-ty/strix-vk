@@ -7,16 +7,13 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 
-// Path B High-Throughput 256-Thread (2x4 Wave32 Grid) Q4_T16x32 + FP16 WMMA GEMM!
-//   - 8 Wave32 subgroups (256 threads): each thread unpacks ONLY 8 nibbles (2x faster dequant!)
-//     and holds only 1-2 coopmat accumulators (half VGPRs -> 2x CU wave occupancy!).
-//   - Adaptive BM = 64 (default) or BM = 32 (epilogue=3 hc_down_inject -> 4x more waves on small N=260!).
-//   - Epilogue modes:
-//       0 = F32 Y[M, N]
-//       1 = F16 Y[M, N]
-//       2 = Fused LM-Head Tile-Argmax -> part_val[M, num_n_blocks], part_idx[M, num_n_blocks]
-//       3 = Fused HC Down+Inject: *0.25 + silu([0..256)) -> lo_f16[M, 256] (y_bda) + inject_f32[M, 4] (aux_bda)!
+// Path B High-Throughput 256-Thread (2x4 Wave32 Grid) Q4_T16x32 + FP16 WMMA GEMM:
+//   - M-inner L2/MALL Tile Swizzling: all m_blocks share L2/MALL-hot weights (8x less lm_head DRAM reads at B=512!)
+//   - VGPR Prefetching of kt+1 raw weights/activations right before WMMA (overlaps DRAM/L2 with compute!)
+//   - Zero-cvt FP16x2 magic-exponent Q4 nibble unpack (v_and_or_b32 + v_pk_add_f16 + v_pk_mul_f16)
+//   - Specialization constant EPILOGUE_SPEC (0=F32, 1=F16, 2=TileArgmax+Gumbel, 3=FusedHcDown BM=32)
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 0) const uint EPILOGUE_SPEC = 0u;
 
 layout(buffer_reference, std430, buffer_reference_align = 4)  readonly buffer QuantsU1Buf { uint data[]; };
 layout(buffer_reference, std430, buffer_reference_align = 2)  readonly buffer ScalesBuf   { float16_t data[]; };
@@ -35,8 +32,10 @@ layout(push_constant) uniform PushConstants {
     uint m;
     uint n;
     uint k;
-    uint epilogue; // 0=F32, 1=F16, 2=TileArgmax(+Gumbel), 3=FusedHcDown(BM=32)
+    uint epilogue; // Kept in PC for ABI compat; EPILOGUE_SPEC drives specialization
 } pc;
+
+const f16vec2 C_NIB_BIAS = f16vec2(-1032.0hf);
 
 uint pcg_hash(uint v) {
     uint state = v * 747796405u + 2891336453u;
@@ -51,21 +50,20 @@ float gumbel_noise(uint seed, uint col) {
 
 shared uvec4 smem_A[64 * 5]; // 5.0 KiB
 shared uvec4 smem_B[64 * 5]; // 5.0 KiB
-shared float smem_C[16 * 64];// 4.0 KiB (Total = 14.0 KiB -> 2 WGs/CU = 16 Wave32s/CU!)
+shared float smem_C[16 * 64];// 4.0 KiB (Total = 14.0 KiB -> 2-4 WGs/CU!)
 
-uvec4 unpack_8_nibbles_to_f16x8(uint w, float sc) {
-    vec2 sc2 = vec2(sc);
-    vec2 b2  = vec2(-8.0 * sc);
-    uint p0 = packHalf2x16(fma(vec2(float((w)       & 0xFu), float((w >> 4)  & 0xFu)), sc2, b2));
-    uint p1 = packHalf2x16(fma(vec2(float((w >> 8)  & 0xFu), float((w >> 12) & 0xFu)), sc2, b2));
-    uint p2 = packHalf2x16(fma(vec2(float((w >> 16) & 0xFu), float((w >> 20) & 0xFu)), sc2, b2));
-    uint p3 = packHalf2x16(fma(vec2(float((w >> 24) & 0xFu), float((w >> 28) & 0xFu)), sc2, b2));
-    return uvec4(p0, p1, p2, p3);
+uvec4 unpack_8_nibbles_to_f16x8(uint w, float16_t sc) {
+    f16vec2 s2 = f16vec2(sc);
+    f16vec2 p0 = (unpackFloat2x16((w          & 0x000F000Fu) | 0x64006400u) + C_NIB_BIAS) * s2;
+    f16vec2 p1 = (unpackFloat2x16(((w >> 4u)  & 0x000F000Fu) | 0x64006400u) + C_NIB_BIAS) * s2;
+    f16vec2 p2 = (unpackFloat2x16(((w >> 8u)  & 0x000F000Fu) | 0x64006400u) + C_NIB_BIAS) * s2;
+    f16vec2 p3 = (unpackFloat2x16(((w >> 12u) & 0x000F000Fu) | 0x64006400u) + C_NIB_BIAS) * s2;
+    return uvec4(packFloat2x16(p0), packFloat2x16(p1), packFloat2x16(p2), packFloat2x16(p3));
 }
 
 void flush_slice_16(uint slice_m_start, uint slice_cnt, uint n_base, uint n_block, uint num_n_blocks) {
     uint tid = gl_LocalInvocationID.x;
-    if (pc.epilogue == 0u) {
+    if (EPILOGUE_SPEC == 0u) {
         F32Buf ybuf = F32Buf(pc.y_bda);
         for (uint i = tid; i < slice_cnt * 64u; i += 256u) {
             uint r = i >> 6;
@@ -74,17 +72,30 @@ void flush_slice_16(uint slice_m_start, uint slice_cnt, uint n_base, uint n_bloc
                 ybuf.data[(slice_m_start + r) * pc.n + n_base + c] = smem_C[i];
             }
         }
-    } else if (pc.epilogue == 1u) {
-        F16Buf ybuf = F16Buf(pc.y_bda);
-        for (uint i = tid; i < slice_cnt * 64u; i += 256u) {
-            uint r = i >> 6;
-            uint c = i & 63u;
-            if (n_base + c < pc.n) {
-                ybuf.data[(slice_m_start + r) * pc.n + n_base + c] = float16_t(smem_C[i]);
+    } else if (EPILOGUE_SPEC == 1u) {
+        // Coalesced 32-bit packed FP16x2 store when N is even (always true for all Qwen4 layers!)
+        if ((pc.n & 1u) == 0u && n_base + 64u <= pc.n) {
+            U32Buf y2 = U32Buf(pc.y_bda);
+            uint n_u2 = pc.n >> 1;
+            uint nb_u2 = n_base >> 1;
+            for (uint i = tid; i < slice_cnt * 32u; i += 256u) {
+                uint r = i >> 5;
+                uint c2 = i & 31u;
+                uint base = r * 64u + c2 * 2u;
+                y2.data[(slice_m_start + r) * n_u2 + nb_u2 + c2] =
+                    packHalf2x16(vec2(smem_C[base], smem_C[base + 1u]));
+            }
+        } else {
+            F16Buf ybuf = F16Buf(pc.y_bda);
+            for (uint i = tid; i < slice_cnt * 64u; i += 256u) {
+                uint r = i >> 6;
+                uint c = i & 63u;
+                if (n_base + c < pc.n) {
+                    ybuf.data[(slice_m_start + r) * pc.n + n_base + c] = float16_t(smem_C[i]);
+                }
             }
         }
-    } else if (pc.epilogue == 2u) {
-        // 16 threads per row (each lane scans 4 cols -> 64 cols!)
+    } else if (EPILOGUE_SPEC == 2u) {
         uint r = tid >> 4;   // 0..15
         uint l16 = tid & 15u;// 0..15
         float best_v = -3.4e38;
@@ -122,7 +133,7 @@ void flush_slice_16(uint slice_m_start, uint slice_cnt, uint n_base, uint n_bloc
             U32Buf(pc.aux_bda).data[out_idx] = best_i;
         }
     } else {
-        // epilogue == 3: Fused HC Down+Inject (*0.25 + silu([0..256)) -> lo_f16[M,256] + inject_f32[M,4])!
+        // EPILOGUE_SPEC == 3: Fused HC Down+Inject (*0.25 + silu([0..256)) -> lo_f16[M,256] + inject_f32[M,4])!
         F16Buf lo_buf  = F16Buf(pc.y_bda);
         F32Buf inj_buf = F32Buf(pc.aux_bda);
         for (uint i = tid; i < slice_cnt * 64u; i += 256u) {
@@ -147,16 +158,20 @@ void main() {
     uint sg_m = sg >> 2;               // 0 or 1
     uint sg_n = sg & 3u;               // 0..3
 
-    bool small_bm = (pc.epilogue == 3u);
-    uint bm = small_bm ? 32u : 64u;
+    const bool small_bm = (EPILOGUE_SPEC == 3u);
+    const uint bm = small_bm ? 32u : 64u;
 
-    uint n_block = gl_WorkGroupID.x;
-    uint m_block = gl_WorkGroupID.y;
+    // M-inner L2/MALL Tile Swizzling: all m_blocks for the same n_block launch together and hit L2!
+    uint num_n_blocks = gl_NumWorkGroups.x;
+    uint num_m_blocks = gl_NumWorkGroups.y;
+    uint wg_linear    = gl_WorkGroupID.y * num_n_blocks + gl_WorkGroupID.x;
+    uint n_block      = wg_linear / num_m_blocks;
+    uint m_block      = wg_linear - n_block * num_m_blocks;
+
     uint m_start = m_block * bm;
     if (m_start >= pc.m) return;
     uint m_cnt = min(bm, pc.m - m_start);
 
-    uint num_n_blocks = (pc.n + 63u) >> 6;
     uint num_n_tiles  = (pc.n + 15u) >> 4;
     uint num_k_tiles  = pc.k >> 5;
     uint k_u4_stride  = pc.k >> 3;
@@ -165,13 +180,12 @@ void main() {
     ScalesBuf   scales = ScalesBuf(pc.scales_bda);
     F16Vec8Buf  xbuf   = F16Vec8Buf(pc.x_f16_bda);
 
-    // 256 threads load 64 rows x 4 uvec4s = 1 uvec4/thread!
     uint a_row = tid >> 2; // 0..63
     uint a_col = tid & 3u; // 0..3
-    bool a_valid = (a_row < m_cnt);
+    bool a_load = (!small_bm || a_row < 32u);
+    bool a_valid = a_load && (a_row < m_cnt);
     uint x_off = (m_start + a_row) * k_u4_stride;
 
-    // 256 threads unpack 64 rows x 4 uint32 words = ONLY 1 uint32 (8 nibbles)/thread!
     uint b_row    = tid >> 2; // 0..63
     uint b_word   = tid & 3u; // 0..3
     uint b_n_tile = n_block * 4u + (b_row >> 4);
@@ -189,45 +203,41 @@ void main() {
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc1 =
         coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
 
-    // Register-pipelined DRAM prefetch: overlap next K-tile's DRAM reads behind WMMA tensor-core compute!
-    uvec4 cur_a = uvec4(0u);
-    if ((!small_bm || a_row < 32u) && a_valid && num_k_tiles > 0u) {
-        cur_a = xbuf.data[x_off + a_col];
-    }
-    uint cur_qw = 0u;
-    float cur_sc = 0.0;
-    if (b_valid && num_k_tiles > 0u) {
-        uint row_idx0 = w_base_t * 16u + b_r_in_t;
-        cur_qw = quants.data[row_idx0 * 4u + b_word];
-        cur_sc = float(scales.data[row_idx0]);
+    // Prologue: prefetch kt = 0 into VGPRs
+    uvec4 a_next = a_valid ? xbuf.data[x_off + a_col] : uvec4(0u);
+    uint qw_next = 0u;
+    float16_t sc_next = float16_t(0.0);
+    if (b_valid) {
+        uint row_idx = w_base_t * 16u + b_r_in_t;
+        qw_next = quants.data[row_idx * 4u + b_word];
+        sc_next = scales.data[row_idx];
     }
 
     for (uint kt = 0u; kt < num_k_tiles; kt++) {
-        // 1. Store already-fetched tile into LDS (unpack 8 nibbles -> FP16)
-        if (!small_bm || a_row < 32u) {
-            smem_A[a_row * 5u + a_col] = cur_a;
+        // 1. Write prefetched A & unpacked B into LDS
+        if (a_load) {
+            smem_A[a_row * 5u + a_col] = a_next;
         }
-        smem_B[b_row * 5u + b_word] = b_valid ? unpack_8_nibbles_to_f16x8(cur_qw, cur_sc) : uvec4(0u);
-
+        smem_B[b_row * 5u + b_word] = b_valid ? unpack_8_nibbles_to_f16x8(qw_next, sc_next) : uvec4(0u);
         barrier();
 
-        // 2. Issue next K-tile's DRAM loads BEFORE WMMA so LPDDR5X latency hides behind matrix cores!
-        uint kt_next = kt + 1u;
-        if (kt_next < num_k_tiles) {
-            if ((!small_bm || a_row < 32u) && a_valid) {
-                cur_a = xbuf.data[x_off + kt_next * 4u + a_col];
+        // 2. Issue kt + 1 DRAM/L2 loads BEFORE WMMA so memory latency overlaps with compute!
+        uint kt1 = kt + 1u;
+        if (kt1 < num_k_tiles) {
+            if (a_valid) {
+                a_next = xbuf.data[x_off + kt1 * 4u + a_col];
             }
             if (b_valid) {
-                uint row_idx_n = (w_base_t + kt_next) * 16u + b_r_in_t;
-                cur_qw = quants.data[row_idx_n * 4u + b_word];
-                cur_sc = float(scales.data[row_idx_n]);
+                uint row_idx = (w_base_t + kt1) * 16u + b_r_in_t;
+                qw_next = quants.data[row_idx * 4u + b_word];
+                sc_next = scales.data[row_idx];
             }
         }
 
+        // 3. Hardware FP16->FP32 WMMA executes while kt + 1 loads are in flight!
         coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA;
         coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB;
 
-        // K-subtile 0
         coopMatLoad(matB, smem_B, b_sg_row * 5u + 0u, 5u, gl_CooperativeMatrixLayoutColumnMajor);
         if (has_acc0) {
             coopMatLoad(matA, smem_A, m_sg_base * 5u + 0u, 5u, gl_CooperativeMatrixLayoutRowMajor);
@@ -238,7 +248,6 @@ void main() {
             acc1 = coopMatMulAdd(matA, matB, acc1);
         }
 
-        // K-subtile 1
         coopMatLoad(matB, smem_B, b_sg_row * 5u + 2u, 5u, gl_CooperativeMatrixLayoutColumnMajor);
         if (has_acc0) {
             coopMatLoad(matA, smem_A, m_sg_base * 5u + 2u, 5u, gl_CooperativeMatrixLayoutRowMajor);

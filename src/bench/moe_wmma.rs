@@ -118,23 +118,28 @@ pub fn run(ctx: &VkContext, alloc: &UmaAllocator, prof: &GpuProfiler) -> Result<
         let mut x_buf = alloc.alloc_zero_copy(ctx, (b_toks * k * 2) as u64)?;
 
         let mut rng = Rng::new(0x2026_0002);
+        let mut q_host = vec![0u8; num_exp * exp_q];
+        let mut s_host = vec![0u16; num_exp * (exp_s / 2)];
         for e in 0..num_exp {
             let w: Vec<f32> = (0..n * k).map(|_| rng.next_f32_signed() * 0.1).collect();
             pack_f32_to_q4_t16x32(
                 &w,
                 n,
                 k,
-                &mut q_buf.as_bytes_mut()[e * exp_q..(e + 1) * exp_q],
-                &mut s_buf.as_slice_mut::<u16>()[e * (exp_s / 2)..(e + 1) * (exp_s / 2)],
+                &mut q_host[e * exp_q..(e + 1) * exp_q],
+                &mut s_host[e * (exp_s / 2)..(e + 1) * (exp_s / 2)],
             );
         }
+        q_buf.as_bytes_mut()[..q_host.len()].copy_from_slice(&q_host);
+        s_buf.as_slice_mut::<u16>()[..s_host.len()].copy_from_slice(&s_host);
         let mut x_f32 = vec![0.0f32; b_toks * k];
-        let x_f16 = x_buf.as_slice_mut::<u16>();
+        let mut x_f16_host = vec![0u16; b_toks * k];
         for i in 0..b_toks * k {
             let h = f16::from_f32(rng.next_f32_signed() * 0.5);
-            x_f16[i] = h.to_bits();
+            x_f16_host[i] = h.to_bits();
             x_f32[i] = h.to_f32();
         }
+        x_buf.as_slice_mut::<u16>()[..x_f16_host.len()].copy_from_slice(&x_f16_host);
 
         let (sorted_tokens, tiles, _, _) =
             build_routing_schedule(b_toks, num_exp, top_k, n, true, 0xCAFE);
@@ -143,7 +148,7 @@ pub fn run(ctx: &VkContext, alloc: &UmaAllocator, prof: &GpuProfiler) -> Result<
         let mut st_buf = alloc.alloc_zero_copy(ctx, (total_routed * 4) as u64)?;
         let mut td_buf =
             alloc.alloc_zero_copy(ctx, (tiles.len() * std::mem::size_of::<TileDesc>()) as u64)?;
-        let y_buf = alloc.alloc_zero_copy(ctx, (total_routed * n * 4) as u64)?;
+        let y_buf = alloc.alloc_host_cached(ctx, (total_routed * n * 4) as u64)?;
 
         st_buf.as_slice_mut::<u32>()[..total_routed].copy_from_slice(&sorted_tokens);
         td_buf.as_slice_mut::<TileDesc>()[..tiles.len()].copy_from_slice(&tiles);
@@ -160,14 +165,14 @@ pub fn run(ctx: &VkContext, alloc: &UmaAllocator, prof: &GpuProfiler) -> Result<
         };
         prof.dispatch_timed(ctx, &pipe, &pc, [tiles.len() as u32, 1, 1])?;
 
-        // Verify every single routed token x 512 outputs against CPU reference
+        // Verify every single routed token x 512 outputs against CPU reference (from L1-cached host RAM!)
         let y_gpu = y_buf.as_slice::<f32>();
         let mut max_abs = 0.0f32;
         let mut checked = 0usize;
         for td in tiles.iter().filter(|t| t.n_block == 0) {
             let e = td.expert_id as usize;
-            let q_slice = &q_buf.as_bytes()[e * exp_q..(e + 1) * exp_q];
-            let s_slice = &s_buf.as_slice::<u16>()[e * (exp_s / 2)..(e + 1) * (exp_s / 2)];
+            let q_slice = &q_host[e * exp_q..(e + 1) * exp_q];
+            let s_slice = &s_host[e * (exp_s / 2)..(e + 1) * (exp_s / 2)];
             for m in 0..td.token_count as usize {
                 let row = td.token_start as usize + m;
                 let tok = sorted_tokens[row] as usize;

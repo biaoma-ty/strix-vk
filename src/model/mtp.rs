@@ -24,6 +24,11 @@ const PLE_BATCH_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/spv/ple_b
 const ARGMAX_BATCH_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/spv/argmax_batch.spv"));
 
 pub const MAX_SPEC_M: usize = 5; // 1 base token + up to 4 draft tokens!
+/// Default lossless LM-head shortlist for `blk.40` greedy MTP drafting (0 = full vocab).
+/// Qwen BPE places common English/Chinese/code tokens in the lowest 65,536 IDs (~98%+ hit rate);
+/// shrinking blk.40 LM head from 286 MB -> 75.5 MB cuts MTP draft latency by ~0.9 ms while trunk
+/// verification (and stochastic temp > 0 drafting) ALWAYS use the full 248,320 vocab (100% lossless!).
+pub const DEFAULT_MTP_SHORTLIST: usize = 65_536;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpecMode {
@@ -223,30 +228,34 @@ pub(crate) struct MtpLayerWeights {
 }
 
 struct SpecPipelines {
-    q4_gemv_m_128: Vec<ComputePipeline>, // SPEC_M = 1..=5 (single weight load from LPDDR5X!)
-    q4_gemv_m_256: Vec<ComputePipeline>, // SPEC_M = 1..=5
-    q8_gemv_m_128: Vec<ComputePipeline>, // SPEC_M = 1..=5
-    hc_spec_m: ComputePipeline,          // L2-coalesced zero-spill tok=WG.x HC!
-    deltanet_spec_m: ComputePipeline,
-    moe_spec_m: Vec<ComputePipeline>,    // SPEC_M = 1..=5
-    spec_ops: ComputePipeline,
+    q4_gemv_m_128: Vec<ComputePipeline>,   // SPEC_M = 1..=5
+    q4_gemv_m_256: Vec<ComputePipeline>,   // SPEC_M = 1..=5
+    q8_gemv_m_128: Vec<ComputePipeline>,   // SPEC_M = 1..=5
+    hc_spec_m: [ComputePipeline; 2],       // [0]=mode 1 (strips smem_lo!), [1]=mode 2
+    deltanet_spec_m: ComputePipeline,      // specialized by DN_MODE_SPEC (0..=4)
+    moe_spec_m: Vec<[ComputePipeline; 4]>, // [SPEC_M - 1][MODE_SPEC 0..4] (Mode 0=128t, Modes 1..3=256t)
+    spec_ops: Vec<ComputePipeline>,        // specialized by MODE_SPEC 0..16 + optimal local_size_x!
     ple_batch: ComputePipeline,
     argmax_batch: ComputePipeline,
 }
 
 struct SpecScratch {
-    buf: UmaBuffer,
+    buf: UmaBuffer,        // GPU-resident DEVICE_LOCAL scratch
+    host_buf: UmaBuffer,   // HOST_CACHED UMA for meta, emb, ple_emb, out_ids (zero WC stalls!)
     logits_buf: UmaBuffer, // HOST_CACHED UMA [MAX_SPEC_M + 1, vocab] F32 (~40 GB/s CPU read for temp > 0!)
     // Optimistic state buffers for zero-corruption verify & instant 0.15ms full-accept commit!
-    dn_states_opt: UmaBuffer, // 30L x 1 or 2 MiB
-    dn_conv_opt: UmaBuffer,   // 30L x 3 x 8192 x 4 B
+    dn_states_opt: UmaBuffer, // 30L x deltanet_layer_stride
+    dn_conv_opt: UmaBuffer,   // 30L x 8192 x 8 B (unified packed FP16 uvec2!)
     ple_conv_opt: UmaBuffer,  // 9 x 8192 x 4 B
     // Per-layer commit cache (12.5 MiB total) so partial accept rolls S_0 in 0.22ms with zero GEMVs!
     commit_conv_out: UmaBuffer, // 30L x (5 * 8192 + 5 * 64) * 4 B
     commit_qkvz: UmaBuffer,     // 30L x (5 * 12352) * 4 B
-    // Offsets into `buf`
+    // Offsets into `host_buf` (all 256-byte aligned)
+    meta_off: u64,         // [16] u32 dynamic SpecMeta (pos0, d1, eos, eot, last, n_acc, acc0, acc1, run_mtp)
     emb_off: u64,          // [5, 2048] F32
     ple_emb_off: u64,      // [5, 2048] F32
+    out_ids_off: u64,      // [5] u32
+    // Offsets into `buf` (all 256-byte aligned)
     res_hc_off: u64,       // [5, 8192] F32 (also holds final trunk h_t after blk.39!)
     trunk_h_off: u64,      // [5, 8192] F32 snapshot of trunk h for blk.40 MTP!
     mtp_h_off: u64,        // [1, 8192] F32 autoregressive h_mtp for multi-step MTP drafts!
@@ -272,10 +281,8 @@ struct SpecScratch {
     moe_mid_off: u64,      // [5, 9, 512] F32
     lm_part_val_off: u64,  // [5, num_n_tiles] F32
     lm_part_idx_off: u64,  // [5, num_n_tiles] u32
-    out_ids_off: u64,      // [5] u32
-    meta_off: u64,         // [16] u32 dynamic SpecMeta (pos0, d1, eos, eot, last, n_acc, acc0, acc1, run_mtp)
-    logits_off: u64,       // [5, vocab] F32 (used only when temperature > 0!)
-    mtp_logits_off: u64,   // [1, vocab] F32 (used only when temperature > 0!)
+    logits_off: u64,       // [5, vocab] F32 in `logits_buf` (used only when temperature > 0!)
+    mtp_logits_off: u64,   // [1, vocab] F32 in `logits_buf` (used only when temperature > 0!)
     dn_conv_stride: u64,   // (5 * 8192 + 5 * 64) * 4 aligned
     qkvz_stride: u64,      // (5 * 12352) * 4 aligned
 }
@@ -438,6 +445,7 @@ pub struct SpeculativeEngine {
     pub mode: SpecMode,
     pub mtp_draft_len: usize,    // 1..=3 (default 1)
     pub lookup_draft_len: usize, // 1..=4 (default 4)
+    pub mtp_shortlist: usize,    // 0 = full vocab; default 65_536 for greedy blk.40 drafting (100% lossless!)
     mtp: Option<MtpLayerWeights>,
     emb_q8: Option<TokenEmbdQ8>,
     pipes: SpecPipelines,
@@ -470,28 +478,32 @@ fn upload_token_embd_q8(
         .par_chunks_mut(dim)
         .zip(s_u16.par_chunks_mut(n_blks))
         .enumerate()
-        .try_for_each(|(row, (q_dst, s_dst))| -> Result<()> {
-            let mut tmp = [0.0f32; 2048];
-            let raw = gguf.tensor_row_bytes(tok_info, row)?;
-            dequantize_row_to_f32(tok_info.ggml_type, raw, &mut tmp)?;
-            for b in 0..n_blks {
-                let off = b * 32;
-                let mut amax = 0.0f32;
-                for j in 0..32 {
-                    amax = amax.max(tmp[off + j].abs());
+        .try_for_each_init(
+            || ([0.0f32; 2048], [0u8; 2048], [0u16; 64]),
+            |(tmp, q_tmp, s_tmp), (row, (q_dst, s_dst))| -> Result<()> {
+                let raw = gguf.tensor_row_bytes(tok_info, row)?;
+                dequantize_row_to_f32(tok_info.ggml_type, raw, tmp)?;
+                for b in 0..n_blks {
+                    let off = b * 32;
+                    let mut amax = 0.0f32;
+                    for j in 0..32 {
+                        amax = amax.max(tmp[off + j].abs());
+                    }
+                    let sc = if amax > 0.0 { amax / 127.0 } else { 0.0 };
+                    let sc_f16 = f16::from_f32(sc);
+                    let sc_real = sc_f16.to_f32();
+                    s_tmp[b] = sc_f16.to_bits();
+                    let inv = if sc_real > 0.0 { 1.0 / sc_real } else { 0.0 };
+                    for j in 0..32 {
+                        let q = (tmp[off + j] * inv).round().clamp(-127.0, 127.0) as i8;
+                        q_tmp[off + j] = q as u8;
+                    }
                 }
-                let sc = if amax > 0.0 { amax / 127.0 } else { 0.0 };
-                let sc_f16 = f16::from_f32(sc);
-                let sc_real = sc_f16.to_f32();
-                s_dst[b] = sc_f16.to_bits();
-                let inv = if sc_real > 0.0 { 1.0 / sc_real } else { 0.0 };
-                for j in 0..32 {
-                    let q = (tmp[off + j] * inv).round().clamp(-127.0, 127.0) as i8;
-                    q_dst[off + j] = q as u8;
-                }
-            }
-            Ok(())
-        })?;
+                q_dst.copy_from_slice(q_tmp);
+                s_dst.copy_from_slice(s_tmp);
+                Ok(())
+            },
+        )?;
 
     println!(
         "  Uploaded GPU Q8_32 token_embd ({:.2} GiB UMA) in {:.2}s (enables 1-submit fused MTP!)",
@@ -502,12 +514,24 @@ fn upload_token_embd_q8(
 }
 
 impl SpeculativeEngine {
+    #[allow(dead_code)]
     pub fn new(
         engine: &Qwen4Engine,
         ctx: &VkContext,
         alloc: &UmaAllocator,
         mode: SpecMode,
         mtp_draft_len: usize,
+    ) -> Result<Self> {
+        Self::new_ext(engine, ctx, alloc, mode, mtp_draft_len, DEFAULT_MTP_SHORTLIST)
+    }
+
+    pub fn new_ext(
+        engine: &Qwen4Engine,
+        ctx: &VkContext,
+        alloc: &UmaAllocator,
+        mode: SpecMode,
+        mtp_draft_len: usize,
+        mtp_shortlist: usize,
     ) -> Result<Self> {
         let t0 = Instant::now();
         let load_mtp = matches!(mode, SpecMode::Mtp | SpecMode::Hybrid);
@@ -580,10 +604,11 @@ impl SpeculativeEngine {
             v_cache.as_bytes_mut().fill(0);
 
             println!(
-                "  Loaded blk.{il} Native MTP weights ({:.2} GiB UMA + {:.1} MiB {} KV) in {:.2}s",
+                "  Loaded blk.{il} Native MTP weights ({:.2} GiB UMA + {:.1} MiB {} KV, shortlist={}) in {:.2}s",
                 arena.total_used as f64 / (1024.0 * 1024.0 * 1024.0),
                 (kv_bytes * 2) as f64 / (1024.0 * 1024.0),
                 if engine.state.kv_int8 { "INT8" } else { "FP16" },
+                if mtp_shortlist == 0 { "full".to_string() } else { mtp_shortlist.to_string() },
                 t0.elapsed().as_secs_f64()
             );
 
@@ -621,35 +646,82 @@ impl SpeculativeEngine {
             q8_gemv_m_128.push(ComputePipeline::from_spv_with_specs(
                 ctx, Q8_GEMV_M_SPV, std::mem::size_of::<GemvMPc>() as u32, Some(32), &[(0, 128), (1, sm)],
             )?);
-            moe_spec_m.push(ComputePipeline::from_spv_with_specs(
-                ctx, MOE_SPEC_M_SPV, std::mem::size_of::<MoeSpecMPc>() as u32, Some(32), &[(1, sm)],
+            moe_spec_m.push([
+                ComputePipeline::from_spv_with_specs(
+                    ctx, MOE_SPEC_M_SPV, std::mem::size_of::<MoeSpecMPc>() as u32, Some(32), &[(0, 0), (1, sm), (2, 128)],
+                )?,
+                ComputePipeline::from_spv_with_specs(
+                    ctx, MOE_SPEC_M_SPV, std::mem::size_of::<MoeSpecMPc>() as u32, Some(32), &[(0, 1), (1, sm), (2, 256)],
+                )?,
+                ComputePipeline::from_spv_with_specs(
+                    ctx, MOE_SPEC_M_SPV, std::mem::size_of::<MoeSpecMPc>() as u32, Some(32), &[(0, 2), (1, sm), (2, 256)],
+                )?,
+                ComputePipeline::from_spv_with_specs(
+                    ctx, MOE_SPEC_M_SPV, std::mem::size_of::<MoeSpecMPc>() as u32, Some(32), &[(0, 3), (1, sm), (2, 256)],
+                )?,
+            ]);
+        }
+        let mut spec_ops = Vec::with_capacity(16);
+        for mode_id in 0..16u32 {
+            let lsz = match mode_id {
+                6 | 8 => 128u32,
+                9 => 32u32,
+                _ => 256u32,
+            };
+            spec_ops.push(ComputePipeline::from_spv_with_specs(
+                ctx, SPEC_OPS_SPV, std::mem::size_of::<SpecOpsPc>() as u32, Some(32), &[(0, mode_id), (1, lsz)],
             )?);
         }
         let pipes = SpecPipelines {
             q4_gemv_m_128,
             q4_gemv_m_256,
             q8_gemv_m_128,
-            hc_spec_m: ComputePipeline::from_spv_bytes(
-                ctx, HC_SPEC_M_SPV, std::mem::size_of::<HcSpecMPc>() as u32, Some(32),
+            hc_spec_m: [
+                ComputePipeline::from_spv_with_spec(
+                    ctx, HC_SPEC_M_SPV, std::mem::size_of::<HcSpecMPc>() as u32, Some(32), Some(1),
+                )?,
+                ComputePipeline::from_spv_with_spec(
+                    ctx, HC_SPEC_M_SPV, std::mem::size_of::<HcSpecMPc>() as u32, Some(32), Some(2),
+                )?,
+            ],
+            deltanet_spec_m: ComputePipeline::from_spv_with_spec(
+                ctx,
+                DELTANET_SPEC_M_SPV,
+                std::mem::size_of::<DeltaNetSpecMPc>() as u32,
+                Some(32),
+                Some(engine.state.deltanet_mode),
             )?,
-            deltanet_spec_m: ComputePipeline::from_spv_bytes(ctx, DELTANET_SPEC_M_SPV, std::mem::size_of::<DeltaNetSpecMPc>() as u32, Some(32))?,
             moe_spec_m,
-            spec_ops: ComputePipeline::from_spv_bytes(ctx, SPEC_OPS_SPV, std::mem::size_of::<SpecOpsPc>() as u32, Some(32))?,
+            spec_ops,
             ple_batch: ComputePipeline::from_spv_bytes(ctx, PLE_BATCH_SPV, std::mem::size_of::<PleBatchPc>() as u32, Some(32))?,
             argmax_batch: ComputePipeline::from_spv_bytes(ctx, ARGMAX_BATCH_SPV, std::mem::size_of::<ArgmaxBatchPc>() as u32, Some(32))?,
         };
 
         let n_dn = engine.cfg.is_recr.iter().filter(|&&b| b).count();
+        let num_lm_tiles = (engine.cfg.vocab_size + 15) / 16;
+
+        // HOST_CACHED UMA buffer for CPU-written & CPU-read fields (zero WC write/readback stalls!)
+        let mut h_cursor = 0u64;
+        let mut h_reserve = |bytes: usize| -> u64 {
+            let off = h_cursor;
+            h_cursor += (((bytes as u64) + 255) / 256) * 256;
+            off
+        };
+        let meta_off = h_reserve(16 * 4);
+        let emb_off = h_reserve(MAX_SPEC_M * 2048 * 4);
+        let ple_emb_off = h_reserve(MAX_SPEC_M * 2048 * 4);
+        let out_ids_off = h_reserve(MAX_SPEC_M * 4);
+        let mut host_buf = alloc.alloc_host_cached(ctx, h_cursor)?;
+        host_buf.as_bytes_mut().fill(0);
+
+        // GPU-only scratch buffer
         let mut cursor = 0u64;
         let mut reserve = |bytes: usize| -> u64 {
             let off = cursor;
             cursor += (((bytes as u64) + 255) / 256) * 256;
             off
         };
-        let num_lm_tiles = (engine.cfg.vocab_size + 15) / 16;
 
-        let emb_off = reserve(MAX_SPEC_M * 2048 * 4);
-        let ple_emb_off = reserve(MAX_SPEC_M * 2048 * 4);
         let res_hc_off = reserve(MAX_SPEC_M * 8192 * 4);
         let trunk_h_off = reserve(MAX_SPEC_M * 8192 * 4);
         let mtp_h_off = reserve(8192 * 4);
@@ -681,8 +753,6 @@ impl SpeculativeEngine {
 
         let lm_part_val_off = reserve(MAX_SPEC_M * num_lm_tiles * 4);
         let lm_part_idx_off = reserve(MAX_SPEC_M * num_lm_tiles * 4);
-        let out_ids_off = reserve(MAX_SPEC_M * 4);
-        let meta_off = reserve(16 * 4);
 
         let mut buf = alloc.alloc_zero_copy(ctx, cursor)?;
         buf.as_bytes_mut().fill(0);
@@ -733,19 +803,23 @@ impl SpeculativeEngine {
             mode,
             mtp_draft_len: mtp_draft_len.clamp(1, 3),
             lookup_draft_len: 4,
+            mtp_shortlist,
             mtp,
             emb_q8,
             pipes,
             scratch: SpecScratch {
                 buf,
+                host_buf,
                 logits_buf,
                 dn_states_opt,
                 dn_conv_opt,
                 ple_conv_opt,
                 commit_conv_out,
                 commit_qkvz,
+                meta_off,
                 emb_off,
                 ple_emb_off,
+                out_ids_off,
                 res_hc_off,
                 trunk_h_off,
                 mtp_h_off,
@@ -771,8 +845,6 @@ impl SpeculativeEngine {
                 moe_mid_off,
                 lm_part_val_off,
                 lm_part_idx_off,
-                out_ids_off,
-                meta_off,
                 logits_off,
                 mtp_logits_off,
                 dn_conv_stride,
@@ -890,7 +962,7 @@ impl SpeculativeEngine {
         need_ple: bool,
     ) -> Result<()> {
         let m = tokens.len();
-        let base = self.scratch.buf.as_bytes_mut();
+        let base = self.scratch.host_buf.as_bytes_mut();
         let emb_off = self.scratch.emb_off as usize;
         let ple_off = self.scratch.ple_emb_off as usize;
 
@@ -965,10 +1037,26 @@ impl SpeculativeEngine {
         aux_bda: u64,
         epilogue: u32,
     ) {
+        self.dispatch_qmat_m_n(dev, cb, mat, mat.n, m, x_bda, y_bda, aux_bda, epilogue);
+    }
+
+    #[inline]
+    fn dispatch_qmat_m_n(
+        &self,
+        dev: &ash::Device,
+        cb: vk::CommandBuffer,
+        mat: QMat,
+        n_override: u32,
+        m: u32,
+        x_bda: u64,
+        y_bda: u64,
+        aux_bda: u64,
+        epilogue: u32,
+    ) {
         let mi = (m as usize).saturating_sub(1).min(MAX_SPEC_M - 1);
         let pipe = if mat.is_q8 {
             &self.pipes.q8_gemv_m_128[mi]
-        } else if mat.n < 4096 {
+        } else if n_override < 4096 {
             &self.pipes.q4_gemv_m_256[mi]
         } else {
             &self.pipes.q4_gemv_m_128[mi]
@@ -980,14 +1068,32 @@ impl SpeculativeEngine {
             y_bda,
             aux_bda,
             m,
-            n: mat.n,
+            n: n_override,
             k: mat.k,
             epilogue,
         };
         unsafe {
             dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe.pipeline);
             dev.cmd_push_constants(cb, pipe.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&pc));
-            dev.cmd_dispatch(cb, (mat.n + 15) / 16, 1, 1);
+            dev.cmd_dispatch(cb, (n_override + 15) / 16, 1, 1);
+        }
+    }
+
+    #[inline]
+    fn dispatch_spec_op(
+        &self,
+        dev: &ash::Device,
+        cb: vk::CommandBuffer,
+        pc: &SpecOpsPc,
+        gx: u32,
+        gy: u32,
+        gz: u32,
+    ) {
+        let pipe = &self.pipes.spec_ops[pc.mode as usize];
+        unsafe {
+            dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe.pipeline);
+            dev.cmd_push_constants(cb, pipe.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(pc));
+            dev.cmd_dispatch(cb, gx, gy, gz);
         }
     }
 
@@ -1015,7 +1121,8 @@ impl SpeculativeEngine {
         fuse_prev_combine: bool,
     ) {
         let s = self.scratch.buf.bda;
-        let p_hc = &self.pipes.hc_spec_m;
+        let p_hc1 = &self.pipes.hc_spec_m[0];
+        let p_hc2 = &self.pipes.hc_spec_m[1];
         unsafe {
             // 1. Optional Combine + Grouped 4-Stream RMSNorm -> xn[M, 8192]
             let pc1 = SpecOpsPc {
@@ -1027,12 +1134,10 @@ impl SpeculativeEngine {
                 f_bda: 0, g_bda: 0, meta_bda: 0,
                 mode: 1, m, pos0: 0, aux_u0: 0, aux_u1: 0, eps, freq_base: 0.0, _pad: 0,
             };
-            dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipes.spec_ops.pipeline);
-            dev.cmd_push_constants(cb, self.pipes.spec_ops.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&pc1));
-            dev.cmd_dispatch(cb, 4, m, 1);
+            self.dispatch_spec_op(dev, cb, &pc1, 4, m, 1);
             GpuProfiler::insert_compute_barrier(dev, cb);
 
-            // 2. L2-Coalesced 8-Way Split-K hc_down_inject [8192 -> 260/256] (tok=WG.x hits 100% L2!)
+            // 2. L2-Coalesced 8-Way Split-K hc_down_inject [8192 -> 260/256] (specialized mode 1!)
             let ph1 = HcSpecMPc {
                 a_bda: hc.down_inject.q_bda,
                 b_bda: hc.down_inject.s_bda,
@@ -1045,12 +1150,12 @@ impl SpeculativeEngine {
                 k: hc.down_inject.k,
                 _pad: 0,
             };
-            dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, p_hc.pipeline);
-            dev.cmd_push_constants(cb, p_hc.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&ph1));
+            dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, p_hc1.pipeline);
+            dev.cmd_push_constants(cb, p_hc1.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&ph1));
             dev.cmd_dispatch(cb, m, (hc.down_inject.n + 15) / 16, 8);
             GpuProfiler::insert_compute_barrier(dev, cb);
 
-            // 3. L2-Coalesced 2-burst hc_up [256 -> 8192] + sigmoid + 0.25*mean -> cur[M, 2048]
+            // 3. L2-Coalesced 2-burst hc_up [256 -> 8192] + sigmoid + 0.25*mean -> cur[M, 2048] (specialized mode 2!)
             let ph2 = HcSpecMPc {
                 a_bda: hc.up.q_bda,
                 b_bda: hc.up.s_bda,
@@ -1063,7 +1168,8 @@ impl SpeculativeEngine {
                 k: hc.up.k,
                 _pad: 0,
             };
-            dev.cmd_push_constants(cb, p_hc.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&ph2));
+            dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, p_hc2.pipeline);
+            dev.cmd_push_constants(cb, p_hc2.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&ph2));
             dev.cmd_dispatch(cb, m, 128, 1);
             GpuProfiler::insert_compute_barrier(dev, cb);
         }
@@ -1079,10 +1185,9 @@ impl SpeculativeEngine {
     ) {
         let s = self.scratch.buf.bda;
         let mi = (m as usize).saturating_sub(1).min(MAX_SPEC_M - 1);
-        let p = &self.pipes.moe_spec_m[mi];
+        let ps = &self.pipes.moe_spec_m[mi];
         unsafe {
-            dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, p.pipeline);
-            // Mode 0: 1-Load Multi-Token Router + shared gate -> router_logits[M, 257]
+            // Mode 0: 257-WG 128t Full-CU Router + shared gate -> router_logits[M, 257]
             let pm0 = MoeSpecMPc {
                 a_bda: moe.router_f16,
                 b_bda: moe.shexp_gate_f16,
@@ -1091,8 +1196,9 @@ impl SpeculativeEngine {
                 e_bda: 0, f_bda: 0, g_bda: 0, h_bda: 0,
                 mode: 0, m,
             };
-            dev.cmd_push_constants(cb, p.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&pm0));
-            dev.cmd_dispatch(cb, 32, 1, 1);
+            dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, ps[0].pipeline);
+            dev.cmd_push_constants(cb, ps[0].layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&pm0));
+            dev.cmd_dispatch(cb, 257, 1, 1);
             GpuProfiler::insert_compute_barrier(dev, cb);
             on_mark(cb, "09_moe_router");
 
@@ -1105,7 +1211,8 @@ impl SpeculativeEngine {
                 e_bda: 0, f_bda: 0, g_bda: 0, h_bda: 0,
                 mode: 1, m,
             };
-            dev.cmd_push_constants(cb, p.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&pm1));
+            dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, ps[1].pipeline);
+            dev.cmd_push_constants(cb, ps[1].layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&pm1));
             dev.cmd_dispatch(cb, 1, 1, 1);
             GpuProfiler::insert_compute_to_indirect_barrier(dev, cb);
             on_mark(cb, "10_moe_dedup");
@@ -1122,12 +1229,13 @@ impl SpeculativeEngine {
                 h_bda: 0,
                 mode: 2, m,
             };
-            dev.cmd_push_constants(cb, p.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&pm2));
+            dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, ps[2].pipeline);
+            dev.cmd_push_constants(cb, ps[2].layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&pm2));
             dev.cmd_dispatch_indirect(cb, self.scratch.buf.buffer, self.scratch.indirect_off);
             GpuProfiler::insert_compute_barrier(dev, cb);
             on_mark(cb, "11_moe_gate_up");
 
-            // Mode 3: Fused 1,024-Wave32 Direct Down + Weighted Sum -> block_out[M, 2048] (ZERO mode 4, ZERO moe_slot_out!)
+            // Mode 3: Fused 1,024-Wave32 Direct Down + Weighted Sum -> block_out[M, 2048] (hoisted 0x64006400 unpack!)
             let pm3 = MoeSpecMPc {
                 a_bda: moe.down_exps.q_bda,
                 b_bda: moe.down_exps.s_bda,
@@ -1139,7 +1247,8 @@ impl SpeculativeEngine {
                 h_bda: s + self.scratch.moe_w_off,
                 mode: 3, m,
             };
-            dev.cmd_push_constants(cb, p.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&pm3));
+            dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, ps[3].pipeline);
+            dev.cmd_push_constants(cb, ps[3].layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&pm3));
             dev.cmd_dispatch(cb, 128, 1, 1);
             GpuProfiler::insert_compute_barrier(dev, cb);
             on_mark(cb, "12_moe_down_sum");
@@ -1158,8 +1267,10 @@ impl SpeculativeEngine {
         m: u32,
         cur_bda: u64,
         full_logits_dst_off: Option<u64>,
+        vocab_limit: usize,
     ) {
         let s = self.scratch.buf.bda;
+        let h = self.scratch.host_buf.bda;
         if let Some(dst_off) = full_logits_dst_off {
             self.dispatch_qmat_m(
                 dev,
@@ -1173,11 +1284,13 @@ impl SpeculativeEngine {
             );
             return;
         }
-        let num_n_tiles = (engine.cfg.vocab_size as u32 + 15) / 16;
-        self.dispatch_qmat_m(
+        let eff_n = vocab_limit.min(engine.cfg.vocab_size) as u32;
+        let num_n_tiles = (eff_n + 15) / 16;
+        self.dispatch_qmat_m_n(
             dev,
             cb,
             engine.output_head,
+            eff_n,
             m,
             cur_bda,
             s + self.scratch.lm_part_val_off,
@@ -1189,7 +1302,7 @@ impl SpeculativeEngine {
         let pa = ArgmaxBatchPc {
             part_val_bda: s + self.scratch.lm_part_val_off,
             part_idx_bda: s + self.scratch.lm_part_idx_off,
-            out_ids_bda: s + self.scratch.out_ids_off,
+            out_ids_bda: h + self.scratch.out_ids_off,
             num_n_blocks: num_n_tiles,
             _pad: 0,
         };
@@ -1214,24 +1327,23 @@ impl SpeculativeEngine {
         mut on_mark: impl FnMut(vk::CommandBuffer, &'static str),
     ) {
         let s = self.scratch.buf.bda;
-        let meta_bda = if use_meta { s + self.scratch.meta_off } else { 0 };
+        let h = self.scratch.host_buf.bda;
+        let meta_bda = if use_meta { h + self.scratch.meta_off } else { 0 };
         let eps = engine.cfg.rms_eps;
         let freq_base = engine.cfg.rope_freq_base;
         let dn_mode = engine.state.deltanet_mode;
         let dn_stride = engine.state.deltanet_layer_stride;
-        let conv_f32_stride = (3 * 8192 * 4) as u64;
+        let conv_pk_stride = (8192 * 8) as u64;
 
         unsafe {
-            // Mode 0: Init res_hc[M, 8192] from emb[M, 2048]
+            // Mode 0: Vectorized 128-bit Init res_hc[M, 8192] from emb[M, 2048]
             let p0 = SpecOpsPc {
-                a_bda: s + self.scratch.emb_off,
+                a_bda: h + self.scratch.emb_off,
                 b_bda: s + self.scratch.res_hc_off,
                 c_bda: 0, d_bda: 0, e_bda: 0, f_bda: 0, g_bda: 0, meta_bda: 0,
                 mode: 0, m, pos0, aux_u0: 0, aux_u1: 0, eps, freq_base, _pad: 0,
             };
-            dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipes.spec_ops.pipeline);
-            dev.cmd_push_constants(cb, self.pipes.spec_ops.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&p0));
-            dev.cmd_dispatch(cb, 8, m, 1);
+            self.dispatch_spec_op(dev, cb, &p0, 2, m, 1);
             GpuProfiler::insert_compute_barrier(dev, cb);
             on_mark(cb, "00_init_ple");
 
@@ -1239,8 +1351,8 @@ impl SpeculativeEngine {
 
             for (il, layer) in engine.layers.iter().enumerate() {
                 if let Some(ple) = &layer.ple {
-                    self.dispatch_qmat_m(dev, cb, ple.key, m, s + self.scratch.ple_emb_off, s + self.scratch.ple_key_off, 0, 0);
-                    self.dispatch_qmat_m(dev, cb, ple.value, m, s + self.scratch.ple_emb_off, s + self.scratch.ple_val_off, 0, 0);
+                    self.dispatch_qmat_m(dev, cb, ple.key, m, h + self.scratch.ple_emb_off, s + self.scratch.ple_key_off, 0, 0);
+                    self.dispatch_qmat_m(dev, cb, ple.value, m, h + self.scratch.ple_emb_off, s + self.scratch.ple_val_off, 0, 0);
                     GpuProfiler::insert_compute_barrier(dev, cb);
 
                     let pb0 = PleBatchPc {
@@ -1275,9 +1387,7 @@ impl SpeculativeEngine {
                         g_bda: 0, meta_bda: 0,
                         mode: 5, m, pos0, aux_u0: 0, aux_u1: 0, eps, freq_base, _pad: 0,
                     };
-                    dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipes.spec_ops.pipeline);
-                    dev.cmd_push_constants(cb, self.pipes.spec_ops.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&pp));
-                    dev.cmd_dispatch(cb, 32, 1, 1);
+                    self.dispatch_spec_op(dev, cb, &pp, 32, 1, 1);
                     GpuProfiler::insert_compute_barrier(dev, cb);
                     on_mark(cb, "00_init_ple");
                 }
@@ -1295,11 +1405,11 @@ impl SpeculativeEngine {
                         GpuProfiler::insert_compute_barrier(dev, cb);
                         on_mark(cb, "02_dn_qkvz");
 
-                        let src_conv = engine.state.deltanet_conv.bda + di * conv_f32_stride;
+                        let src_conv = engine.state.deltanet_conv.bda + di * conv_pk_stride;
                         let dst_conv = if commit_directly {
                             src_conv
                         } else {
-                            self.scratch.dn_conv_opt.bda + di * conv_f32_stride
+                            self.scratch.dn_conv_opt.bda + di * conv_pk_stride
                         };
                         let ppre = SpecOpsPc {
                             a_bda: qkvz_bda,
@@ -1312,9 +1422,7 @@ impl SpeculativeEngine {
                             meta_bda: 0,
                             mode: 6, m, pos0, aux_u0: 0, aux_u1: 0, eps, freq_base, _pad: 0,
                         };
-                        dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipes.spec_ops.pipeline);
-                        dev.cmd_push_constants(cb, self.pipes.spec_ops.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&ppre));
-                        dev.cmd_dispatch(cb, 64, 1, 1);
+                        self.dispatch_spec_op(dev, cb, &ppre, 64, 1, 1);
                         GpuProfiler::insert_compute_barrier(dev, cb);
                         on_mark(cb, "03_dn_pre_conv");
 
@@ -1370,9 +1478,7 @@ impl SpeculativeEngine {
                             meta_bda,
                             mode: 9, m, pos0, aux_u0: 0, aux_u1: 0, eps, freq_base, _pad: engine.state.kv_int8 as u32,
                         };
-                        dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipes.spec_ops.pipeline);
-                        dev.cmd_push_constants(cb, self.pipes.spec_ops.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&pq0));
-                        dev.cmd_dispatch(cb, 18, m, 1);
+                        self.dispatch_spec_op(dev, cb, &pq0, 18, m, 1);
                         GpuProfiler::insert_compute_barrier(dev, cb);
 
                         let pq1 = SpecOpsPc {
@@ -1384,8 +1490,7 @@ impl SpeculativeEngine {
                             f_bda: 0, g_bda: 0, meta_bda,
                             mode: 10, m, pos0, aux_u0: 0, aux_u1: 0, eps, freq_base, _pad: engine.state.kv_int8 as u32,
                         };
-                        dev.cmd_push_constants(cb, self.pipes.spec_ops.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&pq1));
-                        dev.cmd_dispatch(cb, 16, m, 1);
+                        self.dispatch_spec_op(dev, cb, &pq1, 16, m, 1);
                         GpuProfiler::insert_compute_barrier(dev, cb);
                         on_mark(cb, "07_qsa_attn");
 
@@ -1408,9 +1513,7 @@ impl SpeculativeEngine {
                         f_bda: 0, g_bda: 0, meta_bda: 0,
                         mode: 2, m, pos0: 0, aux_u0: 0, aux_u1: 0, eps, freq_base, _pad: 0,
                     };
-                    dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipes.spec_ops.pipeline);
-                    dev.cmd_push_constants(cb, self.pipes.spec_ops.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&pcomb));
-                    dev.cmd_dispatch(cb, 32, m, 1);
+                    self.dispatch_spec_op(dev, cb, &pcomb, 8, m, 1);
                     GpuProfiler::insert_compute_barrier(dev, cb);
                     pending_combine = false;
                 } else {
@@ -1437,7 +1540,7 @@ impl SpeculativeEngine {
                 } else {
                     None
                 };
-                self.record_lm_head_argmax_m(engine, dev, cb, m, s + self.scratch.cur_off, full_dst);
+                self.record_lm_head_argmax_m(engine, dev, cb, m, s + self.scratch.cur_off, full_dst, engine.cfg.vocab_size);
                 on_mark(cb, "13_lm_head");
             } else {
                 let pcomb = SpecOpsPc {
@@ -1448,9 +1551,7 @@ impl SpeculativeEngine {
                     f_bda: 0, g_bda: 0, meta_bda: 0,
                     mode: 2, m, pos0: 0, aux_u0: 0, aux_u1: 0, eps, freq_base, _pad: 0,
                 };
-                dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipes.spec_ops.pipeline);
-                dev.cmd_push_constants(cb, self.pipes.spec_ops.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&pcomb));
-                dev.cmd_dispatch(cb, 32, m, 1);
+                self.dispatch_spec_op(dev, cb, &pcomb, 8, m, 1);
                 GpuProfiler::insert_compute_barrier(dev, cb);
                 dev.cmd_copy_buffer(
                     cb,
@@ -1501,11 +1602,12 @@ impl SpeculativeEngine {
         //    Verify(2) -> GPU Accept -> GPU Q8 Emb -> Conditional Commit -> blk.40 MTP Draft!
         if let (Some(cb), Some(emb_q8)) = (self.static_exec.cb_fused_m2, self.emb_q8.as_ref()) {
             let s = self.scratch.buf.bda;
-            let meta_bda = s + self.scratch.meta_off;
+            let h = self.scratch.host_buf.bda;
+            let meta_bda = h + self.scratch.meta_off;
             let eps = engine.cfg.rms_eps;
             let dn_mode = engine.state.deltanet_mode;
             let dn_stride = engine.state.deltanet_layer_stride;
-            let conv_f32_stride = (3 * 8192 * 4) as u64;
+            let conv_pk_stride = (8192 * 8) as u64;
             let n_dn = engine.cfg.is_recr.iter().filter(|&&b| b).count();
 
             unsafe {
@@ -1518,28 +1620,25 @@ impl SpeculativeEngine {
                 GpuProfiler::insert_compute_barrier(dev, cb);
 
                 // Stage B1: GPU Greedy Accept (Mode 12, 1 thread) -> writes meta[5..9]
-                dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipes.spec_ops.pipeline);
                 let p12 = SpecOpsPc {
-                    a_bda: s + self.scratch.out_ids_off,
+                    a_bda: h + self.scratch.out_ids_off,
                     b_bda: 0, c_bda: 0, d_bda: 0, e_bda: 0, f_bda: 0, g_bda: 0,
                     meta_bda,
                     mode: 12, m: 2, pos0: 0, aux_u0: 0, aux_u1: 0, eps, freq_base: 0.0, _pad: 0,
                 };
-                dev.cmd_push_constants(cb, self.pipes.spec_ops.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&p12));
-                dev.cmd_dispatch(cb, 1, 1, 1);
+                self.dispatch_spec_op(dev, cb, &p12, 1, 1, 1);
                 GpuProfiler::insert_compute_barrier(dev, cb);
 
-                // Stage B2: GPU Q8_32 token_embd lookup for accepted[0..2] (Mode 13)
+                // Stage B2: GPU Q8_32 token_embd lookup for accepted[0..2] (Mode 13 -> host_buf.emb_off)
                 let p13 = SpecOpsPc {
                     a_bda: emb_q8.q_buf.bda,
                     b_bda: emb_q8.s_buf.bda,
-                    c_bda: s + self.scratch.emb_off,
+                    c_bda: h + self.scratch.emb_off,
                     d_bda: 0, e_bda: 0, f_bda: 0, g_bda: 0,
                     meta_bda,
                     mode: 13, m: 2, pos0: 0, aux_u0: 0, aux_u1: 0, eps, freq_base: 0.0, _pad: 0,
                 };
-                dev.cmd_push_constants(cb, self.pipes.spec_ops.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&p13));
-                dev.cmd_dispatch(cb, 8, 2, 1);
+                self.dispatch_spec_op(dev, cb, &p13, 8, 2, 1);
 
                 // Stage C1: Conditional Full-Accept Copy (Mode 14, runs ONLY if meta[5] == 2)
                 for &(src_bda, dst_bda, byte_sz) in &[
@@ -1554,8 +1653,7 @@ impl SpeculativeEngine {
                         meta_bda,
                         mode: 14, m: 2, pos0: 0, aux_u0: (byte_sz / 16) as u32, aux_u1: 0, eps, freq_base: 0.0, _pad: 0,
                     };
-                    dev.cmd_push_constants(cb, self.pipes.spec_ops.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&p14));
-                    dev.cmd_dispatch(cb, 512, 1, 1);
+                    self.dispatch_spec_op(dev, cb, &p14, 512, 1, 1);
                 }
 
                 // Stage C2: Conditional Partial-Accept Rollback (runs ONLY if meta[5] < 2)
@@ -1569,17 +1667,15 @@ impl SpeculativeEngine {
                     meta_bda,
                     mode: 5, m: 2, pos0: 0, aux_u0: 2, aux_u1: 0, eps, freq_base: 0.0, _pad: 0,
                 };
-                dev.cmd_push_constants(cb, self.pipes.spec_ops.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&pp));
-                dev.cmd_dispatch(cb, 32, 1, 1);
+                self.dispatch_spec_op(dev, cb, &pp, 32, 1, 1);
 
                 for di in 0..n_dn {
                     let di64 = di as u64;
                     let qkvz_bda = self.scratch.commit_qkvz.bda + di64 * self.scratch.qkvz_stride;
                     let conv_out_bda = self.scratch.commit_conv_out.bda + di64 * self.scratch.dn_conv_stride;
-                    let conv_bda = engine.state.deltanet_conv.bda + di64 * conv_f32_stride;
+                    let conv_bda = engine.state.deltanet_conv.bda + di64 * conv_pk_stride;
                     let st_bda = engine.state.deltanet_states.bda + di64 * dn_stride;
 
-                    dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipes.spec_ops.pipeline);
                     let pcv = SpecOpsPc {
                         a_bda: qkvz_bda, b_bda: 0,
                         c_bda: conv_bda, d_bda: conv_bda,
@@ -1587,8 +1683,7 @@ impl SpeculativeEngine {
                         meta_bda,
                         mode: 6, m: 2, pos0: 0, aux_u0: 2, aux_u1: 0, eps, freq_base: 0.0, _pad: 0,
                     };
-                    dev.cmd_push_constants(cb, self.pipes.spec_ops.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&pcv));
-                    dev.cmd_dispatch(cb, 64, 1, 1);
+                    self.dispatch_spec_op(dev, cb, &pcv, 64, 1, 1);
 
                     dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipes.deltanet_spec_m.pipeline);
                     let pdn = DeltaNetSpecMPc {
@@ -1668,7 +1763,7 @@ impl SpeculativeEngine {
             {
                 let off = self.scratch.meta_off as usize;
                 let meta = bytemuck::cast_slice_mut::<u8, u32>(
-                    &mut self.scratch.buf.as_bytes_mut()[off..off + 16 * 4],
+                    &mut self.scratch.host_buf.as_bytes_mut()[off..off + 16 * 4],
                 );
                 meta[0] = pos0;
             }
@@ -1696,7 +1791,7 @@ impl SpeculativeEngine {
         };
 
         let preds = if compute_logits && !write_full_logits {
-            let bytes = self.scratch.buf.as_bytes();
+            let bytes = self.scratch.host_buf.as_bytes();
             let off = self.scratch.out_ids_off as usize;
             bytemuck::cast_slice::<u8, u32>(&bytes[off..off + (m as usize) * 4]).to_vec()
         } else {
@@ -1819,7 +1914,8 @@ impl SpeculativeEngine {
     ) {
         let mtp = self.mtp.as_ref().expect("blk.40 MTP weights required");
         let s = self.scratch.buf.bda;
-        let meta_bda = if use_meta { s + self.scratch.meta_off } else { 0 };
+        let h = self.scratch.host_buf.bda;
+        let meta_bda = if use_meta { h + self.scratch.meta_off } else { 0 };
         let fused_flag = if use_meta { 1u32 } else { 0u32 };
         let eps = engine.cfg.rms_eps;
         let freq_base = engine.cfg.rope_freq_base;
@@ -1827,7 +1923,7 @@ impl SpeculativeEngine {
         unsafe {
             // 1. Mode 11: [enorm(emb[t]) ; hnorm(h[t, c])] -> eh_in[M*4, 4096]
             let p11 = SpecOpsPc {
-                a_bda: s + self.scratch.emb_off,
+                a_bda: h + self.scratch.emb_off,
                 b_bda: h_bda,
                 c_bda: mtp.enorm,
                 d_bda: mtp.hnorm,
@@ -1835,9 +1931,7 @@ impl SpeculativeEngine {
                 f_bda: 0, g_bda: 0, meta_bda,
                 mode: 11, m, pos0, aux_u0: fused_flag, aux_u1: 0, eps, freq_base, _pad: 0,
             };
-            dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipes.spec_ops.pipeline);
-            dev.cmd_push_constants(cb, self.pipes.spec_ops.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&p11));
-            dev.cmd_dispatch(cb, 4, m, 1);
+            self.dispatch_spec_op(dev, cb, &p11, 4, m, 1);
             GpuProfiler::insert_compute_barrier(dev, cb);
 
             // 2. eh_proj [4096 -> 2048] across all 4 streams of each token -> res_hc[M, 8192]
@@ -1865,9 +1959,7 @@ impl SpeculativeEngine {
                 meta_bda,
                 mode: 9, m, pos0, aux_u0: fused_flag, aux_u1: 0, eps, freq_base, _pad: engine.state.kv_int8 as u32,
             };
-            dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipes.spec_ops.pipeline);
-            dev.cmd_push_constants(cb, self.pipes.spec_ops.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&pq0));
-            dev.cmd_dispatch(cb, 18, m, 1);
+            self.dispatch_spec_op(dev, cb, &pq0, 18, m, 1);
             GpuProfiler::insert_compute_barrier(dev, cb);
 
             if kv_only {
@@ -1883,8 +1975,7 @@ impl SpeculativeEngine {
                 f_bda: 0, g_bda: 0, meta_bda,
                 mode: 10, m, pos0, aux_u0: fused_flag, aux_u1: 0, eps, freq_base, _pad: engine.state.kv_int8 as u32,
             };
-            dev.cmd_push_constants(cb, self.pipes.spec_ops.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&pq1));
-            dev.cmd_dispatch(cb, 16, m, 1);
+            self.dispatch_spec_op(dev, cb, &pq1, 16, m, 1);
             GpuProfiler::insert_compute_barrier(dev, cb);
 
             self.dispatch_qmat_m(dev, cb, mtp.wo, m, s + self.scratch.qsa_attn_off, s + self.scratch.block_out_off, 0, 0);
@@ -1893,7 +1984,7 @@ impl SpeculativeEngine {
             self.record_hc_mix_m(dev, cb, &mtp.hc_ffn, m, eps, true);
             self.record_moe_m(dev, cb, &mtp.moe, m);
 
-            // 4. Standalone combine for blk.40 MoE -> updated res_hc[M, 8192]
+            // 4. Standalone 128-bit combine for blk.40 MoE -> updated res_hc[M, 8192]
             let pcomb = SpecOpsPc {
                 a_bda: s + self.scratch.res_hc_off,
                 b_bda: 0, c_bda: 0,
@@ -1902,9 +1993,7 @@ impl SpeculativeEngine {
                 f_bda: 0, g_bda: 0, meta_bda: 0,
                 mode: 2, m, pos0: 0, aux_u0: 0, aux_u1: 0, eps, freq_base, _pad: 0,
             };
-            dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipes.spec_ops.pipeline);
-            dev.cmd_push_constants(cb, self.pipes.spec_ops.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&pcomb));
-            dev.cmd_dispatch(cb, 32, m, 1);
+            self.dispatch_spec_op(dev, cb, &pcomb, 8, m, 1);
             GpuProfiler::insert_compute_barrier(dev, cb);
 
             // Save LAST accepted token's h_nextn into mtp_h_off!
@@ -1916,9 +2005,7 @@ impl SpeculativeEngine {
                     meta_bda,
                     mode: 15, m, pos0: 0, aux_u0: 0, aux_u1: 0, eps, freq_base: 0.0, _pad: 0,
                 };
-                dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipes.spec_ops.pipeline);
-                dev.cmd_push_constants(cb, self.pipes.spec_ops.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&p15));
-                dev.cmd_dispatch(cb, 32, 1, 1);
+                self.dispatch_spec_op(dev, cb, &p15, 32, 1, 1);
             } else {
                 let last_off = ((m - 1) as u64) * 8192 * 4;
                 dev.cmd_copy_buffer(
@@ -1941,7 +2028,13 @@ impl SpeculativeEngine {
                 } else {
                     None
                 };
-                self.record_lm_head_argmax_m(engine, dev, cb, 1, s + self.scratch.cur_off, full_dst);
+                // Lossless shortlist for greedy blk.40 draft (full vocab when writing stochastic logits!)
+                let vocab_lim = if !write_full_logits && self.mtp_shortlist > 0 {
+                    self.mtp_shortlist.min(engine.cfg.vocab_size)
+                } else {
+                    engine.cfg.vocab_size
+                };
+                self.record_lm_head_argmax_m(engine, dev, cb, 1, s + self.scratch.cur_off, full_dst, vocab_lim);
             }
         }
     }
@@ -1982,7 +2075,7 @@ impl SpeculativeEngine {
             );
         })?;
         let draft_tok = if compute_last_logit && !write_full_logits {
-            let bytes = self.scratch.buf.as_bytes();
+            let bytes = self.scratch.host_buf.as_bytes();
             let off = self.scratch.out_ids_off as usize;
             u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
         } else {
@@ -2062,7 +2155,7 @@ impl SpeculativeEngine {
         let eps = engine.cfg.rms_eps;
         let dn_mode = engine.state.deltanet_mode;
         let dn_stride = engine.state.deltanet_layer_stride;
-        let conv_f32_stride = (3 * 8192 * 4) as u64;
+        let conv_pk_stride = (8192 * 8) as u64;
         let n_dn = engine.cfg.is_recr.iter().filter(|&&b| b).count();
         let h_bda = s + self.scratch.trunk_h_off;
 
@@ -2089,7 +2182,6 @@ impl SpeculativeEngine {
                 );
             } else {
                 let k = n_acc as u32;
-                dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipes.spec_ops.pipeline);
                 let pp = SpecOpsPc {
                     a_bda: 0, b_bda: 0,
                     c_bda: engine.state.ple_conv_hist.bda,
@@ -2099,25 +2191,22 @@ impl SpeculativeEngine {
                     g_bda: 0, meta_bda: 0,
                     mode: 5, m: k, pos0, aux_u0: 0, aux_u1: 0, eps, freq_base: 0.0, _pad: 0,
                 };
-                dev.cmd_push_constants(cb, self.pipes.spec_ops.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&pp));
-                dev.cmd_dispatch(cb, 32, 1, 1);
+                self.dispatch_spec_op(dev, cb, &pp, 32, 1, 1);
 
                 for di in 0..n_dn {
                     let di64 = di as u64;
                     let qkvz_bda = self.scratch.commit_qkvz.bda + di64 * self.scratch.qkvz_stride;
                     let conv_out_bda = self.scratch.commit_conv_out.bda + di64 * self.scratch.dn_conv_stride;
-                    let conv_bda = engine.state.deltanet_conv.bda + di64 * conv_f32_stride;
+                    let conv_bda = engine.state.deltanet_conv.bda + di64 * conv_pk_stride;
                     let st_bda = engine.state.deltanet_states.bda + di64 * dn_stride;
 
-                    dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipes.spec_ops.pipeline);
                     let pcv = SpecOpsPc {
                         a_bda: qkvz_bda, b_bda: 0,
                         c_bda: conv_bda, d_bda: conv_bda,
                         e_bda: 0, f_bda: 0, g_bda: 0, meta_bda: 0,
                         mode: 6, m: k, pos0, aux_u0: 1, aux_u1: 0, eps, freq_base: 0.0, _pad: 0,
                     };
-                    dev.cmd_push_constants(cb, self.pipes.spec_ops.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&pcv));
-                    dev.cmd_dispatch(cb, 64, 1, 1);
+                    self.dispatch_spec_op(dev, cb, &pcv, 64, 1, 1);
 
                     dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipes.deltanet_spec_m.pipeline);
                     let pdn = DeltaNetSpecMPc {
@@ -2158,7 +2247,7 @@ impl SpeculativeEngine {
         })?;
 
         let next_d1 = if run_mtp && compute_mtp_logit && !write_full_logits {
-            let bytes = self.scratch.buf.as_bytes();
+            let bytes = self.scratch.host_buf.as_bytes();
             let off = self.scratch.out_ids_off as usize;
             Some(u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]))
         } else {
@@ -2321,7 +2410,7 @@ impl SpeculativeEngine {
         let vocab = engine.cfg.vocab_size;
 
         if self.mode == SpecMode::Off || max_draft == 0 {
-            let (pred, gs, _) = engine.step_single_cb(ctx, prof, last_tok, true)?;
+            let (pred, gs, _) = engine.step_single_cb_with_logits(ctx, prof, last_tok, true, stochastic)?;
             let out_tok = if stochastic {
                 engine.sample_last_logits(pred, temp, top_k, top_p, seed)
             } else {
@@ -2426,7 +2515,7 @@ impl SpeculativeEngine {
         // If no drafts proposed (e.g., Lookup mode with no n-gram match, or MTP hit EOS):
         // Fall straight back to full-speed Path A static CB (88.4 tok/s, zero waste)!
         if drafts.is_empty() {
-            let (pred, gs, _) = engine.step_single_cb(ctx, prof, last_tok, true)?;
+            let (pred, gs, _) = engine.step_single_cb_with_logits(ctx, prof, last_tok, true, stochastic)?;
             let out_tok = if stochastic {
                 engine.sample_last_logits(pred, temp, top_k, top_p, seed)
             } else {
@@ -2452,7 +2541,7 @@ impl SpeculativeEngine {
                 {
                     let off = self.scratch.meta_off as usize;
                     let meta = bytemuck::cast_slice_mut::<u8, u32>(
-                        &mut self.scratch.buf.as_bytes_mut()[off..off + 16 * 4],
+                        &mut self.scratch.host_buf.as_bytes_mut()[off..off + 16 * 4],
                     );
                     meta[0] = pos0 as u32;
                     meta[1] = d1;
@@ -2465,7 +2554,7 @@ impl SpeculativeEngine {
                 self.stats.total_verify_ms += gs * 1e3;
 
                 let (n_acc, acc0, acc1, run_mtp, next_d1) = {
-                    let bytes = self.scratch.buf.as_bytes();
+                    let bytes = self.scratch.host_buf.as_bytes();
                     let moff = self.scratch.meta_off as usize;
                     let meta = bytemuck::cast_slice::<u8, u32>(&bytes[moff..moff + 16 * 4]);
                     let ooff = self.scratch.out_ids_off as usize;
@@ -2698,6 +2787,7 @@ impl SpeculativeEngine {
         mtp_b
             + emb_b
             + self.scratch.buf.size
+            + self.scratch.host_buf.size
             + self.scratch.logits_buf.size
             + self.scratch.dn_states_opt.size
             + self.scratch.dn_conv_opt.size
@@ -2722,6 +2812,7 @@ impl SpeculativeEngine {
             emb.s_buf.destroy(device);
         }
         self.scratch.buf.destroy(device);
+        self.scratch.host_buf.destroy(device);
         self.scratch.logits_buf.destroy(device);
         self.scratch.dn_states_opt.destroy(device);
         self.scratch.dn_conv_opt.destroy(device);
@@ -2731,10 +2822,12 @@ impl SpeculativeEngine {
         for p in self.pipes.q4_gemv_m_128 { p.destroy(device); }
         for p in self.pipes.q4_gemv_m_256 { p.destroy(device); }
         for p in self.pipes.q8_gemv_m_128 { p.destroy(device); }
-        self.pipes.hc_spec_m.destroy(device);
+        for p in self.pipes.hc_spec_m { p.destroy(device); }
         self.pipes.deltanet_spec_m.destroy(device);
-        for p in self.pipes.moe_spec_m { p.destroy(device); }
-        self.pipes.spec_ops.destroy(device);
+        for ps in self.pipes.moe_spec_m {
+            for p in ps { p.destroy(device); }
+        }
+        for p in self.pipes.spec_ops { p.destroy(device); }
         self.pipes.ple_batch.destroy(device);
         self.pipes.argmax_batch.destroy(device);
     }

@@ -13,6 +13,7 @@
 //   mode 1: dispatch(M, (n+15)/16, 8) -> tok=WG.x, n_tile=WG.y, k_split=WG.z
 //   mode 2: dispatch(M, 128, 1)       -> tok=WG.x, n_tile=WG.y
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 0) const uint MODE_SPEC = 1u;
 
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer QuantsBuf { uvec4 data[]; };
 layout(buffer_reference, std430, buffer_reference_align = 2)  readonly buffer ScalesBuf { float16_t data[]; };
@@ -35,23 +36,17 @@ layout(push_constant) uniform PushConstants {
 shared float smem_k[8][16];
 shared float smem_lo[256];
 
+const f16vec2 C_NIB_BIAS = f16vec2(-1032.0hf);
+
 float sigmoid(float x) { return 1.0 / (1.0 + exp(-x)); }
 float silu(float x)    { return x / (1.0 + exp(-x)); }
 
 float dot_u32_nibbles(uint word, vec4 x0, vec4 x1) {
-    vec4 w0 = vec4(
-        float(int((word)       & 0xFu) - 8),
-        float(int((word >> 4)  & 0xFu) - 8),
-        float(int((word >> 8)  & 0xFu) - 8),
-        float(int((word >> 12) & 0xFu) - 8)
-    );
-    vec4 w1 = vec4(
-        float(int((word >> 16) & 0xFu) - 8),
-        float(int((word >> 20) & 0xFu) - 8),
-        float(int((word >> 24) & 0xFu) - 8),
-        float(int((word >> 28) & 0xFu) - 8)
-    );
-    return dot(w0, x0) + dot(w1, x1);
+    f16vec2 p0 = unpackFloat2x16((word          & 0x000F000Fu) | 0x64006400u) + C_NIB_BIAS;
+    f16vec2 p1 = unpackFloat2x16(((word >> 4u)  & 0x000F000Fu) | 0x64006400u) + C_NIB_BIAS;
+    f16vec2 p2 = unpackFloat2x16(((word >> 8u)  & 0x000F000Fu) | 0x64006400u) + C_NIB_BIAS;
+    f16vec2 p3 = unpackFloat2x16(((word >> 12u) & 0x000F000Fu) | 0x64006400u) + C_NIB_BIAS;
+    return dot(vec4(p0, p1), x0) + dot(vec4(p2, p3), x1);
 }
 
 void main() {
@@ -60,7 +55,7 @@ void main() {
     uint lane = gl_SubgroupInvocationID;
     uint tok  = gl_WorkGroupID.x;
 
-    if (pc.mode == 1u) {
+    if (MODE_SPEC == 1u) {
         // 8-Way Inter-WG x 8-Wave32 Split-K hc_down_inject [8192 -> 260/256]
         uint n_tile  = gl_WorkGroupID.y;
         uint k_split = gl_WorkGroupID.z; // 0..7

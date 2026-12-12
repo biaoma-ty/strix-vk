@@ -116,7 +116,7 @@ impl ComputePipeline {
 
         let pipelines = unsafe {
             ctx.device
-                .create_compute_pipelines(vk::PipelineCache::null(), &cpci, None)
+                .create_compute_pipelines(ctx.pipeline_cache, &cpci, None)
                 .map_err(|(_, e)| anyhow!("vkCreateComputePipelines failed: {:?}", e))?
         };
 

@@ -72,7 +72,42 @@ void main() {
 
     float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0, a4 = 0.0;
 
-    for (uint kt = sg * 2u + half_k; kt < num_k_tiles; kt += stride_k) {
+    uint kt = sg * 2u + half_k;
+    for (; kt + stride_k < num_k_tiles; kt += stride_k * 2u) {
+        uint row_idx0 = (base_tile + kt) * 16u + row_in_tile;
+        uint row_idx1 = (base_tile + kt + stride_k) * 16u + row_in_tile;
+        uvec4 q0a = quants.data[row_idx0 * 2u + 0u];
+        uvec4 q0b = quants.data[row_idx0 * 2u + 1u];
+        uvec4 q1a = quants.data[row_idx1 * 2u + 0u];
+        uvec4 q1b = quants.data[row_idx1 * 2u + 1u];
+        float sc0 = float(scales.data[row_idx0]);
+        float sc1 = float(scales.data[row_idx1]);
+
+        vec4 w;
+        {
+            uint kv = kt * 8u;
+            float s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0, s4 = 0.0;
+            ACCUM_I8(q0a.x, 0u) ACCUM_I8(q0a.y, 1u) ACCUM_I8(q0a.z, 2u) ACCUM_I8(q0a.w, 3u)
+            ACCUM_I8(q0b.x, 4u) ACCUM_I8(q0b.y, 5u) ACCUM_I8(q0b.z, 6u) ACCUM_I8(q0b.w, 7u)
+            a0 = fma(s0, sc0, a0);
+            if (SPEC_M >= 2u) a1 = fma(s1, sc0, a1);
+            if (SPEC_M >= 3u) a2 = fma(s2, sc0, a2);
+            if (SPEC_M >= 4u) a3 = fma(s3, sc0, a3);
+            if (SPEC_M >= 5u) a4 = fma(s4, sc0, a4);
+        }
+        {
+            uint kv = (kt + stride_k) * 8u;
+            float s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0, s4 = 0.0;
+            ACCUM_I8(q1a.x, 0u) ACCUM_I8(q1a.y, 1u) ACCUM_I8(q1a.z, 2u) ACCUM_I8(q1a.w, 3u)
+            ACCUM_I8(q1b.x, 4u) ACCUM_I8(q1b.y, 5u) ACCUM_I8(q1b.z, 6u) ACCUM_I8(q1b.w, 7u)
+            a0 = fma(s0, sc1, a0);
+            if (SPEC_M >= 2u) a1 = fma(s1, sc1, a1);
+            if (SPEC_M >= 3u) a2 = fma(s2, sc1, a2);
+            if (SPEC_M >= 4u) a3 = fma(s3, sc1, a3);
+            if (SPEC_M >= 5u) a4 = fma(s4, sc1, a4);
+        }
+    }
+    for (; kt < num_k_tiles; kt += stride_k) {
         uint row_idx = (base_tile + kt) * 16u + row_in_tile;
         uvec4 q0 = quants.data[row_idx * 2u + 0u];
         uvec4 q1 = quants.data[row_idx * 2u + 1u];

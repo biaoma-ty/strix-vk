@@ -12,6 +12,7 @@ use crate::vk::{ComputePipeline, GpuProfiler, UmaAllocator, VkContext};
 
 const Q4_WMMA_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/spv/q4_wmma_gemm.spv"));
 const Q8_WMMA_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/spv/q8_wmma_gemm.spv"));
+const HC_UP_MIX_WMMA_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/spv/hc_up_mix_wmma.spv"));
 const ARGMAX_BATCH_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/spv/argmax_batch.spv"));
 const HC_BATCH_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/spv/hc_batch.spv"));
 const PLE_BATCH_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/spv/ple_batch.spv"));
@@ -26,17 +27,43 @@ const MOE_GU_WMMA_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/spv/moe
 const MOE_DOWN_WMMA_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/spv/moe_grouped_wmma_down.spv"));
 const MOE_COMBINE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/spv/moe_combine_batch.spv"));
 const PREFILL_OPS_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/spv/prefill_ops.spv"));
-const CONV_SYNC_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/spv/conv_sync.spv"));
+const DN_WY_PREP_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/spv/deltanet_wy_prep.spv"));
+const DN_WY_ROLL_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/spv/deltanet_wy_roll.spv"));
 
 pub const KV_PAGE_SIZE: usize = 16;
 
+/// Exact byte stride of ONE slot × ONE layer of Gated DeltaNet state across all precision modes:
+///   0=FP32 (2 MiB), 1..3=FP16/BF16 (1 MiB), 4=INT8-SR (528 KiB = 524,288 B i8 + 16,384 B f32 row scales).
+#[inline]
+pub fn deltanet_layer_stride(deltanet_mode: u32) -> usize {
+    match deltanet_mode {
+        0 => 32 * 128 * 128 * 4,
+        4 => 32 * 128 * 128 + 32 * 128 * 4, // 540,672 B
+        _ => 32 * 128 * 128 * 2,
+    }
+}
+
+#[inline]
+pub fn deltanet_mode_name(deltanet_mode: u32) -> &'static str {
+    match deltanet_mode {
+        0 => "FP32",
+        1 => "FP16-RTN",
+        2 => "BF16-RTN",
+        4 => "INT8-SR",
+        _ => "BF16-SR",
+    }
+}
+
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
-struct ConvSyncPc {
-    f32_bda: u64,
-    pk_bda: u64,
-    mode: u32,
-    _pad: u32,
+struct HcUpMixWmmaPc {
+    up_q_bda: u64,
+    up_s_bda: u64,
+    lo_f16_bda: u64,
+    xn_f16_bda: u64,
+    cur_f16_bda: u64,
+    m: u32,
+    k: u32,
 }
 
 #[repr(C)]
@@ -269,6 +296,38 @@ struct PrefillOpsPc {
     eps: f32,
 }
 
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct DnWyPrepPc {
+    conv_out_bda: u64,
+    gate_bda: u64,
+    w_f16_bda: u64,
+    u_f16_bda: u64,
+    qt_f16_bda: u64,
+    kt_f16_bda: u64,
+    m_f16_bda: u64,
+    decay_bda: u64,
+    chunk_len: u32,
+    num_chunks: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct DnWyRollPc {
+    state_bda: u64,
+    w_f16_bda: u64,
+    u_f16_bda: u64,
+    qt_f16_bda: u64,
+    kt_f16_bda: u64,
+    m_f16_bda: u64,
+    decay_bda: u64,
+    raw_out_bda: u64,
+    slot_id: u32,
+    chunk_len: u32,
+    num_chunks: u32,
+    seed_base: u32,
+}
+
 #[allow(dead_code)]
 pub struct PagedStatePool {
     pub max_slots: usize,
@@ -277,7 +336,7 @@ pub struct PagedStatePool {
     pub num_phys_pages: usize,
     pub deltanet_mode: u32,
     pub kv_int8: bool,
-    pub(crate) dn_elem_bytes: usize,
+    pub(crate) dn_layer_stride: usize,
     // Per-layer buffers (< 2.00 GiB each even at max_slots = 512!)
     pub(crate) dn_states: Vec<UmaBuffer>, // 30 buffers
     pub(crate) dn_convs: Vec<UmaBuffer>,  // 30 buffers
@@ -324,10 +383,10 @@ impl PagedStatePool {
         let t0 = Instant::now();
         let max_pages_per_seq = (max_ctx.max(2048) + KV_PAGE_SIZE - 1) / KV_PAGE_SIZE;
         let num_phys_pages = (max_slots * ((max_ctx + KV_PAGE_SIZE - 1) / KV_PAGE_SIZE)).max(max_pages_per_seq);
-        let dn_elem_bytes = if deltanet_mode == 0 { 4usize } else { 2usize };
+        let dn_layer_stride = deltanet_layer_stride(deltanet_mode);
         let mut total_bytes = 0u64;
 
-        let dn_state_layer_bytes = (max_slots * 32 * 128 * 128 * dn_elem_bytes) as u64;
+        let dn_state_layer_bytes = (max_slots * dn_layer_stride) as u64;
         let dn_conv_layer_bytes = (max_slots * 8192 * 8) as u64; // packed uvec2 (4x FP16) per channel!
         let ple_conv_bytes = (max_slots * 9 * 8192 * 4) as u64;
         let qsa_kv_layer_bytes = (num_phys_pages as u64) * kv_page_bytes(kv_int8);
@@ -395,12 +454,7 @@ impl PagedStatePool {
             max_slots,
             max_ctx,
             num_phys_pages,
-            match deltanet_mode {
-                0 => "FP32",
-                1 => "FP16-RTN",
-                2 => "BF16-RTN",
-                _ => "BF16-SR",
-            },
+            deltanet_mode_name(deltanet_mode),
             if kv_int8 { "INT8" } else { "FP16" },
             total_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
             t0.elapsed().as_secs_f64()
@@ -413,7 +467,7 @@ impl PagedStatePool {
             num_phys_pages,
             deltanet_mode,
             kv_int8,
-            dn_elem_bytes,
+            dn_layer_stride,
             dn_states,
             dn_convs,
             ple_conv,
@@ -565,7 +619,7 @@ impl PagedStatePool {
 
     fn clear_slot_recurrent_state(&mut self, slot: u32) {
         let s = slot as usize;
-        let dn_stride = 32 * 128 * 128 * self.dn_elem_bytes;
+        let dn_stride = self.dn_layer_stride;
         let cv_stride = 8192 * 8;
         for st in &mut self.dn_states {
             st.as_bytes_mut()[s * dn_stride..(s + 1) * dn_stride].fill(0);
@@ -591,8 +645,9 @@ impl PagedStatePool {
 }
 
 struct PathBPipelines {
-    q4_wmma: ComputePipeline,
-    q8_wmma: ComputePipeline,
+    q4_wmma: [ComputePipeline; 4], // specialized by EPILOGUE_SPEC: 0=F32, 1=F16, 2=Argmax, 3=HcDown
+    q8_wmma: [ComputePipeline; 3], // specialized by EPILOGUE_SPEC: 0=F32, 1=F16, 2=Argmax
+    hc_up_mix_wmma: ComputePipeline,
     argmax_batch: ComputePipeline,
     hc_batch: ComputePipeline,
     ple_batch: ComputePipeline,
@@ -607,22 +662,25 @@ struct PathBPipelines {
     moe_down_wmma: ComputePipeline,
     moe_combine: ComputePipeline,
     prefill_ops: ComputePipeline,
-    conv_sync: ComputePipeline,
+    dn_wy_prep: ComputePipeline,
+    dn_wy_roll: ComputePipeline,
 }
 
 struct PathBScratch {
-    buf: UmaBuffer,
+    buf: UmaBuffer,      // GPU-resident DEVICE_LOCAL scratch
+    host_buf: UmaBuffer, // HOST_CACHED UMA for CPU-written/CPU-read fields (zero WC readback stalls!)
     slot_ids_off: u64,
     seq_pos_off: u64,
     emb_f32_off: u64,
     mtp_emb_f32_off: u64,
     ple_emb_f32_off: u64,
+    sample_cfg_off: u64,
+    out_ids_off: u64,
     ple_emb_f16_off: u64,
     res_hc_off: u64,
     xn_f16_off: u64,
     lo_f16_off: u64,
     inject_f32_off: u64,
-    hc_gate_f16_off: u64,
     cur_f16_off: u64,
     block_out_off: u64,
     ple_key_off: u64,
@@ -651,8 +709,6 @@ struct PathBScratch {
     moe_out_f16_off: u64,
     lm_part_val_off: u64,
     lm_part_idx_off: u64,
-    sample_cfg_off: u64,
-    out_ids_off: u64,
 }
 
 pub struct BatchTokenInput<'a> {
@@ -745,14 +801,24 @@ impl PathBEngine {
         )?;
 
         let pipes = PathBPipelines {
-            q4_wmma: ComputePipeline::from_spv_bytes(ctx, Q4_WMMA_SPV, std::mem::size_of::<WmmaGemmPc>() as u32, Some(32))?,
-            q8_wmma: ComputePipeline::from_spv_bytes(ctx, Q8_WMMA_SPV, std::mem::size_of::<WmmaGemmPc>() as u32, Some(32))?,
+            q4_wmma: [
+                ComputePipeline::from_spv_with_spec(ctx, Q4_WMMA_SPV, std::mem::size_of::<WmmaGemmPc>() as u32, Some(32), Some(0))?,
+                ComputePipeline::from_spv_with_spec(ctx, Q4_WMMA_SPV, std::mem::size_of::<WmmaGemmPc>() as u32, Some(32), Some(1))?,
+                ComputePipeline::from_spv_with_spec(ctx, Q4_WMMA_SPV, std::mem::size_of::<WmmaGemmPc>() as u32, Some(32), Some(2))?,
+                ComputePipeline::from_spv_with_spec(ctx, Q4_WMMA_SPV, std::mem::size_of::<WmmaGemmPc>() as u32, Some(32), Some(3))?,
+            ],
+            q8_wmma: [
+                ComputePipeline::from_spv_with_spec(ctx, Q8_WMMA_SPV, std::mem::size_of::<WmmaGemmPc>() as u32, Some(32), Some(0))?,
+                ComputePipeline::from_spv_with_spec(ctx, Q8_WMMA_SPV, std::mem::size_of::<WmmaGemmPc>() as u32, Some(32), Some(1))?,
+                ComputePipeline::from_spv_with_spec(ctx, Q8_WMMA_SPV, std::mem::size_of::<WmmaGemmPc>() as u32, Some(32), Some(2))?,
+            ],
+            hc_up_mix_wmma: ComputePipeline::from_spv_bytes(ctx, HC_UP_MIX_WMMA_SPV, std::mem::size_of::<HcUpMixWmmaPc>() as u32, Some(32))?,
             argmax_batch: ComputePipeline::from_spv_bytes(ctx, ARGMAX_BATCH_SPV, std::mem::size_of::<ArgmaxBatchPc>() as u32, Some(32))?,
             hc_batch: ComputePipeline::from_spv_bytes(ctx, HC_BATCH_SPV, std::mem::size_of::<HcBatchPc>() as u32, Some(32))?,
             ple_batch: ComputePipeline::from_spv_bytes(ctx, PLE_BATCH_SPV, std::mem::size_of::<PleBatchPc>() as u32, Some(32))?,
             dn_pre_batch: ComputePipeline::from_spv_bytes(ctx, DN_PRE_BATCH_SPV, std::mem::size_of::<DnPreBatchPc>() as u32, Some(32))?,
-            dn_step_batch: ComputePipeline::from_spv_bytes(ctx, DN_STEP_BATCH_SPV, std::mem::size_of::<DnStepBatchPc>() as u32, Some(32))?,
-            dn_spec_batch: ComputePipeline::from_spv_bytes(ctx, DN_SPEC_BATCH_SPV, std::mem::size_of::<DnSpecBatchPc>() as u32, Some(32))?,
+            dn_step_batch: ComputePipeline::from_spv_with_spec(ctx, DN_STEP_BATCH_SPV, std::mem::size_of::<DnStepBatchPc>() as u32, Some(32), Some(deltanet_mode))?,
+            dn_spec_batch: ComputePipeline::from_spv_with_spec(ctx, DN_SPEC_BATCH_SPV, std::mem::size_of::<DnSpecBatchPc>() as u32, Some(32), Some(deltanet_mode))?,
             qsa_batch: ComputePipeline::from_spv_bytes(ctx, QSA_BATCH_SPV, std::mem::size_of::<QsaBatchPc>() as u32, Some(32))?,
             qsa_prefill_wmma: ComputePipeline::from_spv_bytes(ctx, QSA_PREFILL_WMMA_SPV, std::mem::size_of::<QsaPrefillWmmaPc>() as u32, Some(32))?,
             moe_router_wmma: ComputePipeline::from_spv_bytes(ctx, MOE_ROUTER_WMMA_SPV, std::mem::size_of::<MoeRouterWmmaPc>() as u32, Some(32))?,
@@ -761,43 +827,57 @@ impl PathBEngine {
             moe_down_wmma: ComputePipeline::from_spv_bytes(ctx, MOE_DOWN_WMMA_SPV, std::mem::size_of::<MoeDownWmmaPc>() as u32, Some(32))?,
             moe_combine: ComputePipeline::from_spv_bytes(ctx, MOE_COMBINE_SPV, std::mem::size_of::<MoeCombinePc>() as u32, Some(32))?,
             prefill_ops: ComputePipeline::from_spv_bytes(ctx, PREFILL_OPS_SPV, std::mem::size_of::<PrefillOpsPc>() as u32, Some(32))?,
-            conv_sync: ComputePipeline::from_spv_bytes(ctx, CONV_SYNC_SPV, std::mem::size_of::<ConvSyncPc>() as u32, Some(32))?,
+            dn_wy_prep: ComputePipeline::from_spv_bytes(ctx, DN_WY_PREP_SPV, std::mem::size_of::<DnWyPrepPc>() as u32, Some(32))?,
+            dn_wy_roll: ComputePipeline::from_spv_with_spec(ctx, DN_WY_ROLL_SPV, std::mem::size_of::<DnWyRollPc>() as u32, Some(32), Some(deltanet_mode))?,
         };
 
+        let b = max_scratch_batch.max(max_slots);
+        let max_batch = b;
+        let num_lm_blocks = (engine.cfg.vocab_size + 63) / 64;
+
+        // HOST_CACHED UMA buffer for CPU-written & CPU-read fields (zero WC readback/write stalls!)
+        let mut h_cursor = 0u64;
+        let mut h_reserve = |bytes: usize| -> u64 {
+            let off = h_cursor;
+            h_cursor += (((bytes as u64) + 255) / 256) * 256;
+            off
+        };
+        let slot_ids_off = h_reserve(b * 4);
+        let seq_pos_off = h_reserve(b * 4);
+        let emb_f32_off = h_reserve(b * 2048 * 4);
+        let mtp_emb_f32_off = h_reserve(b * 2048 * 4);
+        let ple_emb_f32_off = h_reserve(b * 2048 * 4);
+        let sample_cfg_off = h_reserve(b * 8);
+        let out_ids_off = h_reserve(b * 4);
+
+        let mut host_buf = alloc.alloc_host_cached(ctx, h_cursor)?;
+        host_buf.as_bytes_mut().fill(0);
+
+        // Pure GPU-resident scratch buffer (hc_gate_f16 deleted; block_out/qkvz_ba/qsa_qkv/qsa_gate halved to FP16!)
         let mut cursor = 0u64;
         let mut reserve = |bytes: usize| -> u64 {
             let off = cursor;
             cursor += (((bytes as u64) + 255) / 256) * 256;
             off
         };
-        let b = max_scratch_batch.max(max_slots);
-        let max_batch = b;
-        let num_lm_blocks = (engine.cfg.vocab_size + 63) / 64;
-
-        let slot_ids_off = reserve(b * 4);
-        let seq_pos_off = reserve(b * 4);
-        let emb_f32_off = reserve(b * 2048 * 4);
-        let mtp_emb_f32_off = reserve(b * 2048 * 4);
-        let ple_emb_f32_off = reserve(b * 2048 * 4);
         let ple_emb_f16_off = reserve(b * 2048 * 2);
         let res_hc_off = reserve(b * 8192 * 4);
         let xn_f16_off = reserve(b * 8192 * 2);
         let lo_f16_off = reserve(b * 256 * 2);
         let inject_f32_off = reserve(b * 4 * 4);
-        let hc_gate_f16_off = reserve(b * 8192 * 2);
         let cur_f16_off = reserve(b * 2048 * 2);
-        let block_out_off = reserve(b * 2048 * 4);
+        let block_out_off = reserve(b * 2048 * 2); // FP16!
         let ple_key_off = reserve(b * 8192 * 4);
         let ple_val_off = reserve(b * 2048 * 4);
         let ple_gated_off = reserve(b * 8192 * 4);
         let ple_norm_off = reserve(b * 8192 * 4);
-        let qkvz_ba_off = reserve(b * 12352 * 4);
+        let qkvz_ba_off = reserve(b * 12352 * 2); // FP16!
         let conv_out_off = reserve(b * 8192 * 4);
         let gdn_gate_off = reserve(b * 64 * 4);
         let gdn_norm_f16_off = reserve(b * 4096 * 2);
-        let qsa_qkv_off = reserve(b * 9216 * 4);
-        let qsa_qout_off = reserve(b * 4096 * 4);
-        let qsa_gate_off = reserve(b * 4096 * 4);
+        let qsa_qkv_off = reserve(b * 9216 * 2);  // FP16!
+        let qsa_qout_off = reserve(b * 4096 * 4); // FP32 (also reused as prefill DeltaNet raw_out staging)
+        let qsa_gate_off = reserve(b * 4096 * 2); // FP16!
         let qsa_attn_f16_off = reserve(b * 4096 * 2);
         let router_logits_off = reserve(b * 256 * 4);
         let topk_ids_off = reserve(b * 8 * 4);
@@ -814,30 +894,31 @@ impl PathBEngine {
         let moe_out_f16_off = reserve(b * 9 * 2048 * 2);
         let lm_part_val_off = reserve(b * num_lm_blocks * 4);
         let lm_part_idx_off = reserve(b * num_lm_blocks * 4);
-        let sample_cfg_off = reserve(b * 8);
-        let out_ids_off = reserve(b * 4);
 
         let mut buf = alloc.alloc_zero_copy(ctx, cursor)?;
         buf.as_bytes_mut().fill(0);
         println!(
-            "  Allocated PathBScratch (max_batch={}) = {:.1} MiB UMA",
+            "  Allocated PathBScratch (max_batch={}) = {:.1} MiB GPU + {:.1} MiB HOST_CACHED UMA",
             max_batch,
-            buf.size as f64 / (1024.0 * 1024.0)
+            buf.size as f64 / (1024.0 * 1024.0),
+            host_buf.size as f64 / (1024.0 * 1024.0),
         );
 
         let scratch = PathBScratch {
             buf,
+            host_buf,
             slot_ids_off,
             seq_pos_off,
             emb_f32_off,
             mtp_emb_f32_off,
             ple_emb_f32_off,
+            sample_cfg_off,
+            out_ids_off,
             ple_emb_f16_off,
             res_hc_off,
             xn_f16_off,
             lo_f16_off,
             inject_f32_off,
-            hc_gate_f16_off,
             cur_f16_off,
             block_out_off,
             ple_key_off,
@@ -866,14 +947,12 @@ impl PathBEngine {
             moe_out_f16_off,
             lm_part_val_off,
             lm_part_idx_off,
-            sample_cfg_off,
-            out_ids_off,
         };
 
         let spec_staging = if enable_mtp_kv {
             let max_spec_b = max_slots.min(16);
             if max_spec_b >= 2 {
-                let dn_stride = (32 * 128 * 128 * pool.dn_elem_bytes) as u64;
+                let dn_stride = pool.dn_layer_stride as u64;
                 let mut dn_states_opt = Vec::with_capacity(n_dn);
                 let mut dn_convs_opt = Vec::with_capacity(n_dn);
                 let mut opt_bytes = 0u64;
@@ -925,7 +1004,7 @@ impl PathBEngine {
             self.pool.ensure_page_for_pos(item.slot_id, item.pos as usize)?;
         }
 
-        let base = self.scratch.buf.as_bytes_mut();
+        let base = self.scratch.host_buf.as_bytes_mut();
         {
             let slots_dst = bytemuck::cast_slice_mut::<u8, u32>(
                 &mut base[self.scratch.slot_ids_off as usize..self.scratch.slot_ids_off as usize + b * 4],
@@ -1030,7 +1109,11 @@ impl PathBEngine {
         sample_bda: u64,
         epilogue: u32,
     ) {
-        let pipe = if mat.is_q8 { &self.pipes.q8_wmma } else { &self.pipes.q4_wmma };
+        let pipe = if mat.is_q8 {
+            &self.pipes.q8_wmma[(epilogue as usize).min(2)]
+        } else {
+            &self.pipes.q4_wmma[(epilogue as usize).min(3)]
+        };
         let pc = WmmaGemmPc {
             quants_bda: mat.q_bda,
             scales_bda: mat.s_bda,
@@ -1096,26 +1179,27 @@ impl PathBEngine {
         );
         GpuProfiler::insert_compute_barrier(dev, cb);
 
-        // 3. WMMA hc_up [B, 256] -> hc_gate_f16[B, 8192] (epilogue=1 -> FP16!)
-        self.dispatch_wmma_dense(dev, cb, hc.up, b, s + self.scratch.lo_f16_off, s + self.scratch.hc_gate_f16_off, 0, 1);
-        GpuProfiler::insert_compute_barrier(dev, cb);
-
-        // 5. Weighted stream mean -> cur_f16[B, 2048]
-        let pc2 = HcBatchPc {
-            a_bda: s + self.scratch.hc_gate_f16_off,
-            b_bda: s + self.scratch.xn_f16_off,
-            c_bda: s + self.scratch.cur_f16_off,
-            d_bda: 0,
-            e_bda: 0,
-            mode: 2,
-            n: 2048,
-            eps,
-            _pad: 0,
+        // 3. Ultra-Fused HC Up + Sigmoid + 0.25*StreamMean WMMA -> cur_f16[B, 2048]!
+        //    Eliminates hc_gate_f16 (8 MiB + 1.30 GiB DRAM round-trip + 81 barriers at B=512)!
+        let pc_up = HcUpMixWmmaPc {
+            up_q_bda: hc.up.q_bda,
+            up_s_bda: hc.up.s_bda,
+            lo_f16_bda: s + self.scratch.lo_f16_off,
+            xn_f16_bda: s + self.scratch.xn_f16_off,
+            cur_f16_bda: s + self.scratch.cur_f16_off,
+            m: b,
+            k: hc.up.k,
         };
         unsafe {
-            dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, p.pipeline);
-            dev.cmd_push_constants(cb, p.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&pc2));
-            dev.cmd_dispatch(cb, 1, b, 1);
+            dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipes.hc_up_mix_wmma.pipeline);
+            dev.cmd_push_constants(
+                cb,
+                self.pipes.hc_up_mix_wmma.layout,
+                vk::ShaderStageFlags::COMPUTE,
+                0,
+                bytemuck::bytes_of(&pc_up),
+            );
+            dev.cmd_dispatch(cb, 64, (b + 63) / 64, 1);
         }
         GpuProfiler::insert_compute_barrier(dev, cb);
     }
@@ -1132,17 +1216,18 @@ impl PathBEngine {
         mut on_mark: impl FnMut(vk::CommandBuffer, &'static str),
     ) {
         let s = self.scratch.buf.bda;
+        let h = self.scratch.host_buf.bda;
         let eps = engine.cfg.rms_eps;
         let freq_base = engine.cfg.rope_freq_base;
         let n_seqs = if spec_m2 { b / 2 } else { b };
         let staging = if spec_m2 { self.spec_staging.as_ref() } else { None };
 
         unsafe {
-            // 0. Init res_hc[B, 8192] + convert ple_emb_f32 -> ple_emb_f16
+            // 0. Vectorized 128-bit Init res_hc[B, 8192] + convert ple_emb_f32 -> ple_emb_f16
             let pc_init = HcBatchPc {
-                a_bda: s + self.scratch.emb_f32_off,
+                a_bda: h + self.scratch.emb_f32_off,
                 b_bda: s + self.scratch.res_hc_off,
-                c_bda: s + self.scratch.ple_emb_f32_off,
+                c_bda: h + self.scratch.ple_emb_f32_off,
                 d_bda: s + self.scratch.ple_emb_f16_off,
                 e_bda: 0,
                 mode: 3,
@@ -1152,7 +1237,7 @@ impl PathBEngine {
             };
             dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipes.hc_batch.pipeline);
             dev.cmd_push_constants(cb, self.pipes.hc_batch.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&pc_init));
-            dev.cmd_dispatch(cb, 32, b, 1);
+            dev.cmd_dispatch(cb, 8, b, 1);
             GpuProfiler::insert_compute_barrier(dev, cb);
             on_mark(cb, "00_init");
 
@@ -1185,7 +1270,7 @@ impl PathBEngine {
                         res_hc_bda: s + self.scratch.res_hc_off,
                         key_bda: ple.conv1d_f16,
                         value_bda: self.pool.ple_conv.bda,
-                        norm_k_bda: s + self.scratch.slot_ids_off,
+                        norm_k_bda: h + self.scratch.slot_ids_off,
                         norm_q_bda: staging.map(|st| st.ple_conv_opt.bda).unwrap_or(0),
                         norm_c_bda: 0,
                         gated_bda: s + self.scratch.ple_gated_off,
@@ -1203,12 +1288,12 @@ impl PathBEngine {
                 self.record_hc_batch_mix(dev, cb, &layer.hc_attn, b, eps, pending_combine);
                 on_mark(cb, "02_hc_mix");
 
-                // Token Mixer -> block_out[B, 2048]
+                // Token Mixer -> block_out[B, 2048] FP16
                 match &layer.mixer {
                     MixerWeights::DeltaNet {
                         qkvz_ba, conv1d, dt_bias, ssm_a, ssm_norm, ssm_out, deltanet_idx,
                     } => {
-                        self.dispatch_wmma_dense(dev, cb, *qkvz_ba, b, s + self.scratch.cur_f16_off, s + self.scratch.qkvz_ba_off, 0, 0);
+                        self.dispatch_wmma_dense(dev, cb, *qkvz_ba, b, s + self.scratch.cur_f16_off, s + self.scratch.qkvz_ba_off, 0, 1);
                         GpuProfiler::insert_compute_barrier(dev, cb);
                         on_mark(cb, "03_dn_qkvz_wmma");
 
@@ -1220,7 +1305,7 @@ impl PathBEngine {
                             dt_bias_bda: *dt_bias,
                             ssm_a_bda: *ssm_a,
                             gate_out_bda: s + self.scratch.gdn_gate_off,
-                            slot_ids_bda: s + self.scratch.slot_ids_off,
+                            slot_ids_bda: h + self.scratch.slot_ids_off,
                             conv_opt_bda: staging.map(|st| st.dn_convs_opt[*deltanet_idx].bda).unwrap_or(0),
                             eps,
                             _pad: 0,
@@ -1240,8 +1325,8 @@ impl PathBEngine {
                                 qkvz_ba_bda: s + self.scratch.qkvz_ba_off,
                                 ssm_norm_bda: *ssm_norm,
                                 out_f16_bda: s + self.scratch.gdn_norm_f16_off,
-                                slot_ids_bda: s + self.scratch.slot_ids_off,
-                                seq_pos_bda: s + self.scratch.seq_pos_off,
+                                slot_ids_bda: h + self.scratch.slot_ids_off,
+                                seq_pos_bda: h + self.scratch.seq_pos_off,
                                 mode: self.pool.deltanet_mode,
                                 layer_salt: (*deltanet_idx as u32).wrapping_mul(0x9E3779B9u32),
                                 eps,
@@ -1258,8 +1343,8 @@ impl PathBEngine {
                                 qkvz_ba_bda: s + self.scratch.qkvz_ba_off,
                                 ssm_norm_bda: *ssm_norm,
                                 out_f16_bda: s + self.scratch.gdn_norm_f16_off,
-                                slot_ids_bda: s + self.scratch.slot_ids_off,
-                                seq_pos_bda: s + self.scratch.seq_pos_off,
+                                slot_ids_bda: h + self.scratch.slot_ids_off,
+                                seq_pos_bda: h + self.scratch.seq_pos_off,
                                 mode: self.pool.deltanet_mode,
                                 layer_salt: (*deltanet_idx as u32).wrapping_mul(0x9E3779B9u32),
                                 eps,
@@ -1272,12 +1357,12 @@ impl PathBEngine {
                         GpuProfiler::insert_compute_barrier(dev, cb);
                         on_mark(cb, "05_dn_state_paged");
 
-                        self.dispatch_wmma_dense(dev, cb, *ssm_out, b, s + self.scratch.gdn_norm_f16_off, s + self.scratch.block_out_off, 0, 0);
+                        self.dispatch_wmma_dense(dev, cb, *ssm_out, b, s + self.scratch.gdn_norm_f16_off, s + self.scratch.block_out_off, 0, 1);
                         GpuProfiler::insert_compute_barrier(dev, cb);
                         on_mark(cb, "06_dn_out_wmma");
                     }
                     MixerWeights::Qsa { qkv, wo, q_norm, k_norm, qsa_idx } => {
-                        self.dispatch_wmma_dense(dev, cb, *qkv, b, s + self.scratch.cur_f16_off, s + self.scratch.qsa_qkv_off, 0, 0);
+                        self.dispatch_wmma_dense(dev, cb, *qkv, b, s + self.scratch.cur_f16_off, s + self.scratch.qsa_qkv_off, 0, 1);
                         GpuProfiler::insert_compute_barrier(dev, cb);
                         on_mark(cb, "07_qsa_qkv_wmma");
 
@@ -1293,8 +1378,8 @@ impl PathBEngine {
                             k_cache_bda: kc_bda,
                             v_cache_bda: vc_bda,
                             block_table_bda: self.pool.block_table.bda,
-                            slot_ids_bda: s + self.scratch.slot_ids_off,
-                            seq_pos_bda: s + self.scratch.seq_pos_off,
+                            slot_ids_bda: h + self.scratch.slot_ids_off,
+                            seq_pos_bda: h + self.scratch.seq_pos_off,
                             mode: 0,
                             max_pages_per_seq: (self.pool.max_pages_per_seq as u32) | ((self.pool.kv_int8 as u32) << 31),
                             eps,
@@ -1314,8 +1399,8 @@ impl PathBEngine {
                             k_cache_bda: 0,
                             v_cache_bda: 0,
                             block_table_bda: self.pool.block_table.bda,
-                            slot_ids_bda: s + self.scratch.slot_ids_off,
-                            seq_pos_bda: s + self.scratch.seq_pos_off,
+                            slot_ids_bda: h + self.scratch.slot_ids_off,
+                            seq_pos_bda: h + self.scratch.seq_pos_off,
                             mode: 1,
                             max_pages_per_seq: (self.pool.max_pages_per_seq as u32) | ((self.pool.kv_int8 as u32) << 31),
                             eps,
@@ -1326,7 +1411,7 @@ impl PathBEngine {
                         GpuProfiler::insert_compute_barrier(dev, cb);
                         on_mark(cb, "08_qsa_paged_gqa");
 
-                        self.dispatch_wmma_dense(dev, cb, *wo, b, s + self.scratch.qsa_attn_f16_off, s + self.scratch.block_out_off, 0, 0);
+                        self.dispatch_wmma_dense(dev, cb, *wo, b, s + self.scratch.qsa_attn_f16_off, s + self.scratch.block_out_off, 0, 1);
                         GpuProfiler::insert_compute_barrier(dev, cb);
                         on_mark(cb, "09_qsa_wo_wmma");
                     }
@@ -1463,7 +1548,7 @@ impl PathBEngine {
                     };
                     dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipes.hc_batch.pipeline);
                     dev.cmd_push_constants(cb, self.pipes.hc_batch.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&pc_comb));
-                    dev.cmd_dispatch(cb, 32, b, 1);
+                    dev.cmd_dispatch(cb, 8, b, 1);
                     GpuProfiler::insert_compute_barrier(dev, cb);
                     pending_combine = false;
                 } else {
@@ -1476,7 +1561,7 @@ impl PathBEngine {
                 on_mark(cb, "02_hc_mix");
 
                 // Fused LM-Head WMMA + Tile-Argmax (+ optional per-seq GPU Gumbel-Max temperature sampling!)
-                let sample_bda = if use_gumbel { s + self.scratch.sample_cfg_off } else { 0 };
+                let sample_bda = if use_gumbel { h + self.scratch.sample_cfg_off } else { 0 };
                 self.dispatch_wmma_dense_ext(
                     dev,
                     cb,
@@ -1493,7 +1578,7 @@ impl PathBEngine {
                 let pa = ArgmaxBatchPc {
                     part_val_bda: s + self.scratch.lm_part_val_off,
                     part_idx_bda: s + self.scratch.lm_part_idx_off,
-                    out_ids_bda: s + self.scratch.out_ids_off,
+                    out_ids_bda: h + self.scratch.out_ids_off,
                     num_n_blocks: (engine.cfg.vocab_size as u32 + 63) / 64,
                     _pad: 0,
                 };
@@ -1520,15 +1605,16 @@ impl PathBEngine {
         mut on_mark: impl FnMut(vk::CommandBuffer, &'static str),
     ) {
         let s = self.scratch.buf.bda;
+        let h = self.scratch.host_buf.bda;
         let eps = engine.cfg.rms_eps;
         let freq_base = engine.cfg.rope_freq_base;
         let t = chunk_len;
 
         unsafe {
             let pc_init = HcBatchPc {
-                a_bda: s + self.scratch.emb_f32_off,
+                a_bda: h + self.scratch.emb_f32_off,
                 b_bda: s + self.scratch.res_hc_off,
-                c_bda: s + self.scratch.ple_emb_f32_off,
+                c_bda: h + self.scratch.ple_emb_f32_off,
                 d_bda: s + self.scratch.ple_emb_f16_off,
                 e_bda: 0,
                 mode: 3,
@@ -1538,7 +1624,7 @@ impl PathBEngine {
             };
             dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipes.hc_batch.pipeline);
             dev.cmd_push_constants(cb, self.pipes.hc_batch.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&pc_init));
-            dev.cmd_dispatch(cb, 32, t, 1);
+            dev.cmd_dispatch(cb, 8, t, 1);
             GpuProfiler::insert_compute_barrier(dev, cb);
 
             let mut pending_combine = false;
@@ -1595,11 +1681,11 @@ impl PathBEngine {
                     MixerWeights::DeltaNet {
                         qkvz_ba, conv1d, dt_bias, ssm_a, ssm_norm, ssm_out, deltanet_idx,
                     } => {
-                        self.dispatch_wmma_dense(dev, cb, *qkvz_ba, t, s + self.scratch.cur_f16_off, s + self.scratch.qkvz_ba_off, 0, 0);
+                        self.dispatch_wmma_dense(dev, cb, *qkvz_ba, t, s + self.scratch.cur_f16_off, s + self.scratch.qkvz_ba_off, 0, 1);
                         GpuProfiler::insert_compute_barrier(dev, cb);
                         on_mark(cb, "02_dn_qkvz");
 
-                        // Mode 1: 100% Parallel DeltaNet Causal Conv1D + SiLU + L2-Norm + Alpha/Beta (22x faster!)
+                        // Mode 1: Tiled-32 Parallel DeltaNet Causal Conv1D + SiLU + L2-Norm + Alpha/Beta!
                         let pp1 = PrefillOpsPc {
                             a_bda: s + self.scratch.qkvz_ba_off,
                             b_bda: *conv1d,
@@ -1619,35 +1705,85 @@ impl PathBEngine {
                         dev.cmd_push_constants(cb, self.pipes.prefill_ops.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&pp1));
                         dev.cmd_dispatch(cb, 64, (t + 31) / 32, 1);
                         GpuProfiler::insert_compute_barrier(dev, cb);
-
-                        // Mode 4: Epilogue Conv1D history update (last 3 tokens -> dn_convs, zero race!)
-                        let mut pp4 = pp1;
-                        pp4.mode = 4;
-                        dev.cmd_push_constants(cb, self.pipes.prefill_ops.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&pp4));
-                        dev.cmd_dispatch(cb, 64, 1, 1);
-                        GpuProfiler::insert_compute_barrier(dev, cb);
                         on_mark(cb, "03_dn_conv");
 
-                        // Mode 2: In-Register DeltaNet T-Token State Roll (30 MiB read ONCE, write ONCE!)
-                        // Reuses qsa_qout_off ([max_batch, 4096] F32) as raw_out staging!
-                        let pp2 = PrefillOpsPc {
-                            a_bda: self.pool.dn_states[*deltanet_idx].bda,
-                            b_bda: s + self.scratch.conv_out_off,
-                            c_bda: s + self.scratch.gdn_gate_off,
-                            d_bda: s + self.scratch.qsa_qout_off,
-                            e_bda: 0,
-                            f_bda: 0,
-                            g_bda: 0,
-                            mode: 2,
-                            slot_id,
-                            chunk_len: t,
-                            dn_mode: self.pool.deltanet_mode,
-                            seed_base: (start_pos + t) ^ ((*deltanet_idx as u32).wrapping_mul(0x9E3779B9u32)),
-                            eps,
-                        };
-                        dev.cmd_push_constants(cb, self.pipes.prefill_ops.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&pp2));
-                        dev.cmd_dispatch(cb, 32, 4, 1);
-                        GpuProfiler::insert_compute_barrier(dev, cb);
+                        // Mode 4: Race-free commit of final 3-token Conv1D history (runs in parallel with WY/Roll!)
+                        let pp4 = PrefillOpsPc { mode: 4, ..pp1 };
+                        dev.cmd_push_constants(cb, self.pipes.prefill_ops.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&pp4));
+                        dev.cmd_dispatch(cb, 64, 1, 1);
+
+                        if t >= 32 {
+                            // Chunkwise Parallel WY Gated DeltaNet with 16x16x16 FP16 WMMA!
+                            // Aliases contiguous moe_mid_f16 + moe_out_f16 (46 KB*B > 35 KB*T -> zero extra VRAM!)
+                            let num_chunks = (t + 31) / 32;
+                            let nc = num_chunks as u64;
+                            let wy_base = s + self.scratch.moe_mid_f16_off;
+                            let mat_bytes = nc * 32 * 32 * 128 * 2; // 262,144 B per chunk
+                            let m_bytes = nc * 32 * 32 * 32 * 2;    //  65,536 B per chunk
+                            let w_bda = wy_base;
+                            let u_bda = w_bda + mat_bytes;
+                            let qt_bda = u_bda + mat_bytes;
+                            let kt_bda = qt_bda + mat_bytes;
+                            let m_bda = kt_bda + mat_bytes;
+                            let decay_bda = m_bda + m_bytes;
+
+                            let pw0 = DnWyPrepPc {
+                                conv_out_bda: s + self.scratch.conv_out_off,
+                                gate_bda: s + self.scratch.gdn_gate_off,
+                                w_f16_bda: w_bda,
+                                u_f16_bda: u_bda,
+                                qt_f16_bda: qt_bda,
+                                kt_f16_bda: kt_bda,
+                                m_f16_bda: m_bda,
+                                decay_bda,
+                                chunk_len: t,
+                                num_chunks,
+                            };
+                            dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipes.dn_wy_prep.pipeline);
+                            dev.cmd_push_constants(cb, self.pipes.dn_wy_prep.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&pw0));
+                            dev.cmd_dispatch(cb, 32, num_chunks, 1);
+                            GpuProfiler::insert_compute_barrier(dev, cb);
+
+                            let pw1 = DnWyRollPc {
+                                state_bda: self.pool.dn_states[*deltanet_idx].bda,
+                                w_f16_bda: w_bda,
+                                u_f16_bda: u_bda,
+                                qt_f16_bda: qt_bda,
+                                kt_f16_bda: kt_bda,
+                                m_f16_bda: m_bda,
+                                decay_bda,
+                                raw_out_bda: s + self.scratch.qsa_qout_off,
+                                slot_id,
+                                chunk_len: t,
+                                num_chunks,
+                                seed_base: (start_pos + t) ^ ((*deltanet_idx as u32).wrapping_mul(0x9E3779B9u32)),
+                            };
+                            dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipes.dn_wy_roll.pipeline);
+                            dev.cmd_push_constants(cb, self.pipes.dn_wy_roll.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&pw1));
+                            dev.cmd_dispatch(cb, 32, 4, 1);
+                            GpuProfiler::insert_compute_barrier(dev, cb);
+                            dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipes.prefill_ops.pipeline);
+                        } else {
+                            // Mode 2: In-Register DeltaNet State Roll for tiny chunks (T < 32)
+                            let pp2 = PrefillOpsPc {
+                                a_bda: self.pool.dn_states[*deltanet_idx].bda,
+                                b_bda: s + self.scratch.conv_out_off,
+                                c_bda: s + self.scratch.gdn_gate_off,
+                                d_bda: s + self.scratch.qsa_qout_off,
+                                e_bda: 0,
+                                f_bda: 0,
+                                g_bda: 0,
+                                mode: 2,
+                                slot_id,
+                                chunk_len: t,
+                                dn_mode: self.pool.deltanet_mode,
+                                seed_base: (start_pos + t) ^ ((*deltanet_idx as u32).wrapping_mul(0x9E3779B9u32)),
+                                eps,
+                            };
+                            dev.cmd_push_constants(cb, self.pipes.prefill_ops.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&pp2));
+                            dev.cmd_dispatch(cb, 32, 4, 1);
+                            GpuProfiler::insert_compute_barrier(dev, cb);
+                        }
                         on_mark(cb, "04_dn_roll");
 
                         // Mode 3: Gated RMSNorm * sigmoid(z) -> gdn_norm_f16[T, 4096]
@@ -1671,12 +1807,12 @@ impl PathBEngine {
                         GpuProfiler::insert_compute_barrier(dev, cb);
                         on_mark(cb, "05_dn_norm");
 
-                        self.dispatch_wmma_dense(dev, cb, *ssm_out, t, s + self.scratch.gdn_norm_f16_off, s + self.scratch.block_out_off, 0, 0);
+                        self.dispatch_wmma_dense(dev, cb, *ssm_out, t, s + self.scratch.gdn_norm_f16_off, s + self.scratch.block_out_off, 0, 1);
                         GpuProfiler::insert_compute_barrier(dev, cb);
                         on_mark(cb, "06_dn_out");
                     }
                     MixerWeights::Qsa { qkv, wo, q_norm, k_norm, qsa_idx } => {
-                        self.dispatch_wmma_dense(dev, cb, *qkv, t, s + self.scratch.cur_f16_off, s + self.scratch.qsa_qkv_off, 0, 0);
+                        self.dispatch_wmma_dense(dev, cb, *qkv, t, s + self.scratch.cur_f16_off, s + self.scratch.qsa_qkv_off, 0, 1);
                         GpuProfiler::insert_compute_barrier(dev, cb);
                         on_mark(cb, "07_qsa_qkv");
 
@@ -1692,8 +1828,8 @@ impl PathBEngine {
                             k_cache_bda: kc_bda,
                             v_cache_bda: vc_bda,
                             block_table_bda: self.pool.block_table.bda,
-                            slot_ids_bda: s + self.scratch.slot_ids_off,
-                            seq_pos_bda: s + self.scratch.seq_pos_off,
+                            slot_ids_bda: h + self.scratch.slot_ids_off,
+                            seq_pos_bda: h + self.scratch.seq_pos_off,
                             mode: 0,
                             max_pages_per_seq: packed_mp,
                             eps,
@@ -1705,7 +1841,7 @@ impl PathBEngine {
                         GpuProfiler::insert_compute_barrier(dev, cb);
 
                         if t >= 16 {
-                            // Tiled WMMA FlashAttention-2 Prefill (16x fewer KV reads + RDNA 3.5 WMMA!)
+                            // Tiled 8-Wave32 WMMA FlashAttention-2 Prefill (25.2 KiB LDS, FP16/INT8 KV + FP16 gate!)
                             let pqw = QsaPrefillWmmaPc {
                                 q_out_bda: s + self.scratch.qsa_qout_off,
                                 k_cache_bda: kc_bda,
@@ -1732,8 +1868,8 @@ impl PathBEngine {
                                 k_cache_bda: 0,
                                 v_cache_bda: 0,
                                 block_table_bda: self.pool.block_table.bda,
-                                slot_ids_bda: s + self.scratch.slot_ids_off,
-                                seq_pos_bda: s + self.scratch.seq_pos_off,
+                                slot_ids_bda: h + self.scratch.slot_ids_off,
+                                seq_pos_bda: h + self.scratch.seq_pos_off,
                                 mode: 1,
                                 max_pages_per_seq: packed_mp,
                                 eps,
@@ -1745,7 +1881,7 @@ impl PathBEngine {
                         }
                         on_mark(cb, "08_qsa_attn");
 
-                        self.dispatch_wmma_dense(dev, cb, *wo, t, s + self.scratch.qsa_attn_f16_off, s + self.scratch.block_out_off, 0, 0);
+                        self.dispatch_wmma_dense(dev, cb, *wo, t, s + self.scratch.qsa_attn_f16_off, s + self.scratch.block_out_off, 0, 1);
                         GpuProfiler::insert_compute_barrier(dev, cb);
                         on_mark(cb, "09_qsa_wo");
                     }
@@ -1873,7 +2009,7 @@ impl PathBEngine {
                     };
                     dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipes.hc_batch.pipeline);
                     dev.cmd_push_constants(cb, self.pipes.hc_batch.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&pc_comb));
-                    dev.cmd_dispatch(cb, 32, t, 1);
+                    dev.cmd_dispatch(cb, 8, t, 1);
                     GpuProfiler::insert_compute_barrier(dev, cb);
                     pending_combine = false;
                 } else {
@@ -1897,7 +2033,7 @@ impl PathBEngine {
                 };
                 dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipes.hc_batch.pipeline);
                 dev.cmd_push_constants(cb, self.pipes.hc_batch.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&pc_comb));
-                dev.cmd_dispatch(cb, 32, t, 1);
+                dev.cmd_dispatch(cb, 8, t, 1);
                 GpuProfiler::insert_compute_barrier(dev, cb);
             }
 
@@ -1955,23 +2091,18 @@ impl PathBEngine {
                 self.dispatch_wmma_dense(dev, cb, engine.output_hc.down_inject, 1, s + self.scratch.xn_f16_off, s + self.scratch.lo_f16_off, s + self.scratch.inject_f32_off, 3);
                 GpuProfiler::insert_compute_barrier(dev, cb);
 
-                self.dispatch_wmma_dense(dev, cb, engine.output_hc.up, 1, s + self.scratch.lo_f16_off, s + self.scratch.hc_gate_f16_off, 0, 1);
-                GpuProfiler::insert_compute_barrier(dev, cb);
-
-                let pc2 = HcBatchPc {
-                    a_bda: s + self.scratch.hc_gate_f16_off,
-                    b_bda: s + self.scratch.xn_f16_off,
-                    c_bda: s + self.scratch.cur_f16_off,
-                    d_bda: 0,
-                    e_bda: 0,
-                    mode: 2,
-                    n: 2048,
-                    eps,
-                    _pad: 0,
+                let pc_up = HcUpMixWmmaPc {
+                    up_q_bda: engine.output_hc.up.q_bda,
+                    up_s_bda: engine.output_hc.up.s_bda,
+                    lo_f16_bda: s + self.scratch.lo_f16_off,
+                    xn_f16_bda: s + self.scratch.xn_f16_off,
+                    cur_f16_bda: s + self.scratch.cur_f16_off,
+                    m: 1,
+                    k: engine.output_hc.up.k,
                 };
-                dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, p.pipeline);
-                dev.cmd_push_constants(cb, p.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&pc2));
-                dev.cmd_dispatch(cb, 1, 1, 1);
+                dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipes.hc_up_mix_wmma.pipeline);
+                dev.cmd_push_constants(cb, self.pipes.hc_up_mix_wmma.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&pc_up));
+                dev.cmd_dispatch(cb, 64, 1, 1);
                 GpuProfiler::insert_compute_barrier(dev, cb);
 
                 self.dispatch_wmma_dense_ext(
@@ -1982,7 +2113,7 @@ impl PathBEngine {
                     s + self.scratch.cur_f16_off,
                     s + self.scratch.lm_part_val_off,
                     s + self.scratch.lm_part_idx_off,
-                    if use_gumbel { s + self.scratch.sample_cfg_off } else { 0 },
+                    if use_gumbel { h + self.scratch.sample_cfg_off } else { 0 },
                     2,
                 );
                 GpuProfiler::insert_compute_barrier(dev, cb);
@@ -1990,7 +2121,7 @@ impl PathBEngine {
                 let pa = ArgmaxBatchPc {
                     part_val_bda: s + self.scratch.lm_part_val_off,
                     part_idx_bda: s + self.scratch.lm_part_idx_off,
-                    out_ids_bda: s + self.scratch.out_ids_off,
+                    out_ids_bda: h + self.scratch.out_ids_off,
                     num_n_blocks: (engine.cfg.vocab_size as u32 + 63) / 64,
                     _pad: 0,
                 };
@@ -2015,15 +2146,16 @@ impl PathBEngine {
         h_src_bda: u64,
     ) {
         let s = self.scratch.buf.bda;
+        let h = self.scratch.host_buf.bda;
         let eps = engine.cfg.rms_eps;
         let freq_base = engine.cfg.rope_freq_base;
-        let eh_in_f16_bda = s + self.scratch.qkvz_ba_off;      // 24.1 MiB >= 16 MiB
-        let mtp_res_hc_bda = s + self.scratch.moe_out_f16_off; // 18.0 MiB >= 16 MiB
+        let eh_in_f16_bda = s + self.scratch.conv_out_off;     // b*32,768 B (exact fit; conv_out is dead after trunk!)
+        let mtp_res_hc_bda = s + self.scratch.moe_out_f16_off; // b*36,864 B >= b*32,768 B!
 
         unsafe {
             // 1. Mode 5: [enorm(mtp_emb) ; hnorm(h_src)] -> eh_in_f16[count*4, 4096]
             let p5 = HcBatchPc {
-                a_bda: s + self.scratch.mtp_emb_f32_off,
+                a_bda: h + self.scratch.mtp_emb_f32_off,
                 b_bda: h_src_bda,
                 c_bda: mtp.enorm,
                 d_bda: mtp.hnorm,
@@ -2042,7 +2174,7 @@ impl PathBEngine {
             self.dispatch_wmma_dense(dev, cb, mtp.eh_proj, count * 4, eh_in_f16_bda, mtp_res_hc_bda, 0, 0);
             GpuProfiler::insert_compute_barrier(dev, cb);
 
-            // 3. hc_attn mix on mtp_res_hc -> cur_f16[count, 2048]
+            // 3. hc_attn mix on mtp_res_hc -> cur_f16[count, 2048] (ultra-fused hc_up_mix_wmma!)
             let pc0 = HcBatchPc {
                 a_bda: mtp_res_hc_bda,
                 b_bda: mtp.hc_attn.norm_bda,
@@ -2062,27 +2194,22 @@ impl PathBEngine {
             self.dispatch_wmma_dense(dev, cb, mtp.hc_attn.down_inject, count, s + self.scratch.xn_f16_off, s + self.scratch.lo_f16_off, s + self.scratch.inject_f32_off, 3);
             GpuProfiler::insert_compute_barrier(dev, cb);
 
-            self.dispatch_wmma_dense(dev, cb, mtp.hc_attn.up, count, s + self.scratch.lo_f16_off, s + self.scratch.hc_gate_f16_off, 0, 1);
-            GpuProfiler::insert_compute_barrier(dev, cb);
-
-            let pc2 = HcBatchPc {
-                a_bda: s + self.scratch.hc_gate_f16_off,
-                b_bda: s + self.scratch.xn_f16_off,
-                c_bda: s + self.scratch.cur_f16_off,
-                d_bda: 0,
-                e_bda: 0,
-                mode: 2,
-                n: 2048,
-                eps,
-                _pad: 0,
+            let pc_up = HcUpMixWmmaPc {
+                up_q_bda: mtp.hc_attn.up.q_bda,
+                up_s_bda: mtp.hc_attn.up.s_bda,
+                lo_f16_bda: s + self.scratch.lo_f16_off,
+                xn_f16_bda: s + self.scratch.xn_f16_off,
+                cur_f16_bda: s + self.scratch.cur_f16_off,
+                m: count,
+                k: mtp.hc_attn.up.k,
             };
-            dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipes.hc_batch.pipeline);
-            dev.cmd_push_constants(cb, self.pipes.hc_batch.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&pc2));
-            dev.cmd_dispatch(cb, 1, count, 1);
+            dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipes.hc_up_mix_wmma.pipeline);
+            dev.cmd_push_constants(cb, self.pipes.hc_up_mix_wmma.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&pc_up));
+            dev.cmd_dispatch(cb, 64, (count + 63) / 64, 1);
             GpuProfiler::insert_compute_barrier(dev, cb);
 
-            // 4. mtp.qkv -> qsa_batch mode 0 (RoPE + write paged mtp_k / mtp_v!)
-            self.dispatch_wmma_dense(dev, cb, mtp.qkv, count, s + self.scratch.cur_f16_off, s + self.scratch.qsa_qkv_off, 0, 0);
+            // 4. mtp.qkv (FP16 output!) -> qsa_batch mode 0 (RoPE + write paged mtp_k / mtp_v!)
+            self.dispatch_wmma_dense(dev, cb, mtp.qkv, count, s + self.scratch.cur_f16_off, s + self.scratch.qsa_qkv_off, 0, 1);
             GpuProfiler::insert_compute_barrier(dev, cb);
 
             let pq0 = QsaBatchPc {
@@ -2094,8 +2221,8 @@ impl PathBEngine {
                 k_cache_bda: mtp_k_bda,
                 v_cache_bda: mtp_v_bda,
                 block_table_bda: self.pool.block_table.bda,
-                slot_ids_bda: s + self.scratch.slot_ids_off,
-                seq_pos_bda: s + self.scratch.seq_pos_off,
+                slot_ids_bda: h + self.scratch.slot_ids_off,
+                seq_pos_bda: h + self.scratch.seq_pos_off,
                 mode: 0,
                 max_pages_per_seq: (self.pool.max_pages_per_seq as u32) | ((self.pool.kv_int8 as u32) << 31),
                 eps,
@@ -2128,7 +2255,7 @@ impl PathBEngine {
         let mtp_v_bda = mtp_v.bda;
         let last_h_bda = self.pool.last_res_hc_bda(slot_id);
 
-        let base = self.scratch.buf.as_bytes_mut();
+        let base = self.scratch.host_buf.as_bytes_mut();
         bytemuck::cast_slice_mut::<u8, u32>(
             &mut base[self.scratch.slot_ids_off as usize..self.scratch.slot_ids_off as usize + 4],
         )[0] = slot_id;
@@ -2160,15 +2287,16 @@ impl PathBEngine {
         h_src_bda: u64,
     ) {
         let s = self.scratch.buf.bda;
+        let h = self.scratch.host_buf.bda;
         let eps = engine.cfg.rms_eps;
         let freq_base = engine.cfg.rope_freq_base;
-        let eh_in_f16_bda = s + self.scratch.qkvz_ba_off;
+        let eh_in_f16_bda = s + self.scratch.moe_out_f16_off; // b*36,864 B >= b*32,768 B; dead before MoE!
         let packed_mp = (self.pool.max_pages_per_seq as u32) | ((self.pool.kv_int8 as u32) << 31);
 
         unsafe {
             // 1. Mode 5: [enorm(mtp_emb) ; hnorm(h_src)] -> eh_in_f16[count*4, 4096]
             let p5 = HcBatchPc {
-                a_bda: s + self.scratch.mtp_emb_f32_off,
+                a_bda: h + self.scratch.mtp_emb_f32_off,
                 b_bda: h_src_bda,
                 c_bda: mtp.enorm,
                 d_bda: mtp.hnorm,
@@ -2187,9 +2315,9 @@ impl PathBEngine {
             self.dispatch_wmma_dense(dev, cb, mtp.eh_proj, count * 4, eh_in_f16_bda, s + self.scratch.res_hc_off, 0, 0);
             GpuProfiler::insert_compute_barrier(dev, cb);
 
-            // 3. hc_attn -> QKV -> Paged QSA KV write + Causal GQA -> wo
+            // 3. hc_attn -> QKV (FP16!) -> Paged QSA KV write + Causal GQA -> wo (FP16!)
             self.record_hc_batch_mix(dev, cb, &mtp.hc_attn, count, eps, false);
-            self.dispatch_wmma_dense(dev, cb, mtp.qkv, count, s + self.scratch.cur_f16_off, s + self.scratch.qsa_qkv_off, 0, 0);
+            self.dispatch_wmma_dense(dev, cb, mtp.qkv, count, s + self.scratch.cur_f16_off, s + self.scratch.qsa_qkv_off, 0, 1);
             GpuProfiler::insert_compute_barrier(dev, cb);
 
             let pq0 = QsaBatchPc {
@@ -2201,8 +2329,8 @@ impl PathBEngine {
                 k_cache_bda: mtp_k_bda,
                 v_cache_bda: mtp_v_bda,
                 block_table_bda: self.pool.block_table.bda,
-                slot_ids_bda: s + self.scratch.slot_ids_off,
-                seq_pos_bda: s + self.scratch.seq_pos_off,
+                slot_ids_bda: h + self.scratch.slot_ids_off,
+                seq_pos_bda: h + self.scratch.seq_pos_off,
                 mode: 0,
                 max_pages_per_seq: packed_mp,
                 eps,
@@ -2222,8 +2350,8 @@ impl PathBEngine {
                 k_cache_bda: 0,
                 v_cache_bda: 0,
                 block_table_bda: self.pool.block_table.bda,
-                slot_ids_bda: s + self.scratch.slot_ids_off,
-                seq_pos_bda: s + self.scratch.seq_pos_off,
+                slot_ids_bda: h + self.scratch.slot_ids_off,
+                seq_pos_bda: h + self.scratch.seq_pos_off,
                 mode: 1,
                 max_pages_per_seq: packed_mp,
                 eps,
@@ -2233,7 +2361,7 @@ impl PathBEngine {
             dev.cmd_dispatch(cb, 16, count, 1);
             GpuProfiler::insert_compute_barrier(dev, cb);
 
-            self.dispatch_wmma_dense(dev, cb, mtp.wo, count, s + self.scratch.qsa_attn_f16_off, s + self.scratch.block_out_off, 0, 0);
+            self.dispatch_wmma_dense(dev, cb, mtp.wo, count, s + self.scratch.qsa_attn_f16_off, s + self.scratch.block_out_off, 0, 1);
             GpuProfiler::insert_compute_barrier(dev, cb);
 
             // 4. hc_ffn (fuses attn combine) -> blk.40 MoE
@@ -2361,7 +2489,7 @@ impl PathBEngine {
             let pa = ArgmaxBatchPc {
                 part_val_bda: s + self.scratch.lm_part_val_off,
                 part_idx_bda: s + self.scratch.lm_part_idx_off,
-                out_ids_bda: s + self.scratch.out_ids_off,
+                out_ids_bda: h + self.scratch.out_ids_off,
                 num_n_blocks: (engine.cfg.vocab_size as u32 + 63) / 64,
                 _pad: 0,
             };
@@ -2395,7 +2523,7 @@ impl PathBEngine {
         let mtp_v_bda = mtp_v.bda;
 
         {
-            let base = self.scratch.buf.as_bytes_mut();
+            let base = self.scratch.host_buf.as_bytes_mut();
             let slots_dst = bytemuck::cast_slice_mut::<u8, u32>(
                 &mut base[self.scratch.slot_ids_off as usize..self.scratch.slot_ids_off as usize + count * 4],
             );
@@ -2444,7 +2572,7 @@ impl PathBEngine {
             );
         })?;
 
-        let bytes = self.scratch.buf.as_bytes();
+        let bytes = self.scratch.host_buf.as_bytes();
         let off = self.scratch.out_ids_off as usize;
         let drafts = bytemuck::cast_slice::<u8, u32>(&bytes[off..off + count * 4]).to_vec();
         Ok((drafts, gpu_sec))
@@ -2517,7 +2645,7 @@ impl PathBEngine {
         })?;
 
         let preds = {
-            let bytes = self.scratch.buf.as_bytes();
+            let bytes = self.scratch.host_buf.as_bytes();
             let off = self.scratch.out_ids_off as usize;
             bytemuck::cast_slice::<u8, u32>(&bytes[off..off + 2 * b * 4]).to_vec()
         };
@@ -2553,7 +2681,7 @@ impl PathBEngine {
 
         // Populate metadata + next_tok embeddings for batched blk.40 MTP pass
         {
-            let base = self.scratch.buf.as_bytes_mut();
+            let base = self.scratch.host_buf.as_bytes_mut();
             let slots_dst = bytemuck::cast_slice_mut::<u8, u32>(
                 &mut base[self.scratch.slot_ids_off as usize..self.scratch.slot_ids_off as usize + t_mtp * 4],
             );
@@ -2578,7 +2706,7 @@ impl PathBEngine {
         let mtp_k_bda = self.pool.mtp_k.as_ref().unwrap().bda;
         let mtp_v_bda = self.pool.mtp_v.as_ref().unwrap().bda;
         let staging = self.spec_staging.as_ref().unwrap();
-        let dn_stride = (32 * 128 * 128 * self.pool.dn_elem_bytes) as u64;
+        let dn_stride = self.pool.dn_layer_stride as u64;
         let cv_stride = 8192 * 8u64;
         let ple_stride = 9 * 8192 * 4u64;
         let hc_stride = 8192 * 4u64;
@@ -2658,7 +2786,7 @@ impl PathBEngine {
         })?;
 
         let draft_ids = {
-            let bytes = self.scratch.buf.as_bytes();
+            let bytes = self.scratch.host_buf.as_bytes();
             let off = self.scratch.out_ids_off as usize;
             bytemuck::cast_slice::<u8, u32>(&bytes[off..off + t_mtp * 4]).to_vec()
         };
@@ -2740,7 +2868,7 @@ impl PathBEngine {
             0
         };
         if mtp_count > 0 {
-            let base = self.scratch.buf.as_bytes_mut();
+            let base = self.scratch.host_buf.as_bytes_mut();
             let emb_off = self.scratch.mtp_emb_f32_off as usize;
             let tok_info = &engine.tok_embd_info;
             let gguf = &engine.gguf;
@@ -2762,7 +2890,7 @@ impl PathBEngine {
                     use_gumbel = true;
                     let off = self.scratch.sample_cfg_off as usize;
                     let dst = bytemuck::cast_slice_mut::<u8, u32>(
-                        &mut self.scratch.buf.as_bytes_mut()[off..off + 8],
+                        &mut self.scratch.host_buf.as_bytes_mut()[off..off + 8],
                     );
                     dst[0] = temp.to_bits();
                     dst[1] = seed;
@@ -2788,7 +2916,7 @@ impl PathBEngine {
         })?;
 
         let next_id = if compute_last_logit {
-            let bytes = self.scratch.buf.as_bytes();
+            let bytes = self.scratch.host_buf.as_bytes();
             let off = self.scratch.out_ids_off as usize;
             u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
         } else {
@@ -2936,7 +3064,7 @@ impl PathBEngine {
                 use_gumbel = true;
                 let off = self.scratch.sample_cfg_off as usize;
                 let dst = bytemuck::cast_slice_mut::<u8, u32>(
-                    &mut self.scratch.buf.as_bytes_mut()[off..off + b * 8],
+                    &mut self.scratch.host_buf.as_bytes_mut()[off..off + b * 8],
                 );
                 for (i, &(temp, seed)) in cfgs.iter().enumerate() {
                     dst[i * 2] = temp.to_bits();
@@ -2951,7 +3079,7 @@ impl PathBEngine {
         })?;
 
         let out_ids = if compute_logits {
-            let bytes = self.scratch.buf.as_bytes();
+            let bytes = self.scratch.host_buf.as_bytes();
             let off = self.scratch.out_ids_off as usize;
             bytemuck::cast_slice::<u8, u32>(&bytes[off..off + b * 4]).to_vec()
         } else {
@@ -3169,25 +3297,19 @@ impl PathBEngine {
                 }
             }
 
-            // 4. 30L DeltaNet Conv1D packed uvec2 (FP16) -> F32[3]
-            dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipes.conv_sync.pipeline);
-            let f32_layer_bytes = 3 * 8192 * 4u64;
+            // 4. 30L DeltaNet Conv1D (unified packed uvec2 FP16 layout -> direct vkCmdCopyBuffer, ZERO compute dispatches!)
             let pk_slot_bytes = 8192 * 8u64;
             for l in 0..n_dn {
-                let pc = ConvSyncPc {
-                    f32_bda: engine.state.deltanet_conv.bda + (l as u64) * f32_layer_bytes,
-                    pk_bda: self.pool.dn_convs[l].bda + s * pk_slot_bytes,
-                    mode: 0,
-                    _pad: 0,
-                };
-                dev.cmd_push_constants(
+                dev.cmd_copy_buffer(
                     cb,
-                    self.pipes.conv_sync.layout,
-                    vk::ShaderStageFlags::COMPUTE,
-                    0,
-                    bytemuck::bytes_of(&pc),
+                    self.pool.dn_convs[l].buffer,
+                    engine.state.deltanet_conv.buffer,
+                    &[vk::BufferCopy {
+                        src_offset: s * pk_slot_bytes,
+                        dst_offset: (l as u64) * pk_slot_bytes,
+                        size: pk_slot_bytes,
+                    }],
                 );
-                dev.cmd_dispatch(cb, 32, 1, 1);
             }
         })?;
 
@@ -3311,25 +3433,19 @@ impl PathBEngine {
                 }
             }
 
-            // 4. 30L DeltaNet Conv1D F32[3] -> packed uvec2 (FP16)
-            dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipes.conv_sync.pipeline);
-            let f32_layer_bytes = 3 * 8192 * 4u64;
+            // 4. 30L DeltaNet Conv1D (unified packed uvec2 FP16 layout -> direct vkCmdCopyBuffer, ZERO compute dispatches!)
             let pk_slot_bytes = 8192 * 8u64;
             for l in 0..n_dn {
-                let pc = ConvSyncPc {
-                    f32_bda: engine.state.deltanet_conv.bda + (l as u64) * f32_layer_bytes,
-                    pk_bda: self.pool.dn_convs[l].bda + s * pk_slot_bytes,
-                    mode: 1,
-                    _pad: 0,
-                };
-                dev.cmd_push_constants(
+                dev.cmd_copy_buffer(
                     cb,
-                    self.pipes.conv_sync.layout,
-                    vk::ShaderStageFlags::COMPUTE,
-                    0,
-                    bytemuck::bytes_of(&pc),
+                    engine.state.deltanet_conv.buffer,
+                    self.pool.dn_convs[l].buffer,
+                    &[vk::BufferCopy {
+                        src_offset: (l as u64) * pk_slot_bytes,
+                        dst_offset: s * pk_slot_bytes,
+                        size: pk_slot_bytes,
+                    }],
                 );
-                dev.cmd_dispatch(cb, 32, 1, 1);
             }
         })?;
 
@@ -3343,7 +3459,7 @@ impl PathBEngine {
     }
 
     pub fn uma_bytes(&self) -> u64 {
-        let mut sum = self.scratch.buf.size;
+        let mut sum = self.scratch.buf.size + self.scratch.host_buf.size;
         for b in &self.pool.dn_states { sum += b.size; }
         for b in &self.pool.dn_convs { sum += b.size; }
         sum += self.pool.ple_conv.size;
@@ -3369,8 +3485,10 @@ impl PathBEngine {
         }
         self.pool.destroy(device);
         self.scratch.buf.destroy(device);
-        self.pipes.q4_wmma.destroy(device);
-        self.pipes.q8_wmma.destroy(device);
+        self.scratch.host_buf.destroy(device);
+        for p in self.pipes.q4_wmma { p.destroy(device); }
+        for p in self.pipes.q8_wmma { p.destroy(device); }
+        self.pipes.hc_up_mix_wmma.destroy(device);
         self.pipes.argmax_batch.destroy(device);
         self.pipes.hc_batch.destroy(device);
         self.pipes.ple_batch.destroy(device);
@@ -3385,6 +3503,7 @@ impl PathBEngine {
         self.pipes.moe_down_wmma.destroy(device);
         self.pipes.moe_combine.destroy(device);
         self.pipes.prefill_ops.destroy(device);
-        self.pipes.conv_sync.destroy(device);
+        self.pipes.dn_wy_prep.destroy(device);
+        self.pipes.dn_wy_roll.destroy(device);
     }
 }

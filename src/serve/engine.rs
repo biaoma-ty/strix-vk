@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Instant;
 
-use crate::model::mtp::{SpecMode, SpeculativeEngine};
+use crate::model::mtp::{SpecMode, SpeculativeEngine, DEFAULT_MTP_SHORTLIST};
 use crate::model::path_b::{BatchSpecM2Input, BatchTokenInput, PathBEngine, KV_PAGE_SIZE};
 use crate::model::qwen4::Qwen4Engine;
 use crate::model::tokenizer::Utf8StreamDecoder;
@@ -185,6 +185,7 @@ impl DualPathEngine {
             deltanet_mode,
             SpecMode::Off,
             2,
+            DEFAULT_MTP_SHORTLIST,
         )
     }
 
@@ -198,6 +199,7 @@ impl DualPathEngine {
         deltanet_mode: u32,
         spec_mode: SpecMode,
         mtp_draft_len: usize,
+        mtp_shortlist: usize,
     ) -> Result<Self> {
         let scratch_batch = max_slots.max(DEFAULT_PREFILL_CHUNK);
         let enable_mtp_kv = matches!(spec_mode, SpecMode::Mtp | SpecMode::Hybrid);
@@ -214,7 +216,14 @@ impl DualPathEngine {
         let n_dn = path_a.cfg.is_recr.iter().filter(|&&b| b).count();
         let prefix_cache = PrefixStateCache::new(ctx, alloc, n_dn, prefix_cache_entries, deltanet_mode)?;
         let spec = if spec_mode != SpecMode::Off {
-            Some(SpeculativeEngine::new(&path_a, ctx, alloc, spec_mode, mtp_draft_len)?)
+            Some(SpeculativeEngine::new_ext(
+                &path_a,
+                ctx,
+                alloc,
+                spec_mode,
+                mtp_draft_len,
+                mtp_shortlist,
+            )?)
         } else {
             None
         };
@@ -853,11 +862,12 @@ impl DualPathEngine {
                     return Ok(true);
                 }
 
+                let need_logits = self.active[seq_idx].params.temperature > 1e-4;
                 let mut pred = 0u32;
                 let mut pf_gpu_s = 0.0f64;
                 for (ti, &tid) in prompt.iter().enumerate() {
                     let is_last = ti + 1 == prompt.len();
-                    let (p, gs, _) = self.path_a.step_single_cb(ctx, prof, tid, is_last)?;
+                    let (p, gs, _) = self.path_a.step_single_cb_with_logits(ctx, prof, tid, is_last, is_last && need_logits)?;
                     pf_gpu_s += gs;
                     self.active[seq_idx].history.push(tid);
                     if is_last {
@@ -888,7 +898,8 @@ impl DualPathEngine {
                 let total = self.active[seq_idx].prompt_tokens.len();
                 let tok = self.active[seq_idx].prompt_tokens[start];
                 let is_last = start + 1 == total;
-                let (pred, gs, _) = self.path_a.step_single_cb(ctx, prof, tok, is_last)?;
+                let need_logits = self.active[seq_idx].params.temperature > 1e-4;
+                let (pred, gs, _) = self.path_a.step_single_cb_with_logits(ctx, prof, tok, is_last, is_last && need_logits)?;
                 self.active[seq_idx].history.push(tok);
                 self.metrics.prefill_tokens += 1;
                 self.metrics.prefill_gpu_ms += gs * 1e3;
@@ -962,8 +973,9 @@ impl DualPathEngine {
                 return Ok(true);
             }
 
-            // Standard Path A single-token static CB decode (~88.4 tok/s GPU!)
-            let (argmax_id, gs, _) = self.path_a.step_single_cb(ctx, prof, tok, true)?;
+            // Standard Path A single-token static CB decode (fused tile-argmax when greedy, full logits when temp > 0!)
+            let need_logits = self.active[seq_idx].params.temperature > 1e-4;
+            let (argmax_id, gs, _) = self.path_a.step_single_cb_with_logits(ctx, prof, tok, true, need_logits)?;
             self.active[seq_idx].history.push(tok);
             let p = &self.active[seq_idx].params;
             let sampled = self.path_a.sample_last_logits(

@@ -9,6 +9,8 @@
 
 // Ultra-Fast 256-Thread (8-Wave32) Tiled WMMA FlashAttention-2 Prefill (16Q:2KV, d=256, PAGE_SIZE=16):
 //   - Grid: (16 Q-heads, ceil(T / 16) Q-tiles, 1) x 256 threads (8 Wave32s)
+//   - Supports BOTH FP16 and INT8 Paged KV caches (MSB of max_pages_per_seq)
+//   - Reads halved FP16 gate_f16 (uvec4 = 8 FP16s/load) + fast 1-cycle exp2 online softmax!
 //   - Q@K^T split 8-ways (only 2 WMMAs per Wave32 -> 2x faster QK^T!)
 //   - P@V runs 128 cols/pass (only 2 passes instead of 4 -> 2x fewer barriers, only 4 vec4s/thread!)
 //   - Total LDS = 25.2 KiB <= 32 KiB, zero VGPR spilling!
@@ -22,15 +24,15 @@ layout(buffer_reference, std430, buffer_reference_align = 4)  readonly buffer U3
 
 layout(push_constant) uniform PushConstants {
     uint64_t q_out_bda;       // [T, 4096] F32
-    uint64_t k_cache_bda;     // Paged [num_phys_pages, 16, 2, 256] FP16 (uvec4)
-    uint64_t v_cache_bda;     // Paged [num_phys_pages, 16, 2, 256] FP16 (uvec4)
-    uint64_t gate_bda;        // [T, 4096] F32
+    uint64_t k_cache_bda;     // Paged [num_phys_pages, 16, 2, 256] FP16 (uvec4) or INT8 (8320 B/page)
+    uint64_t v_cache_bda;     // Paged [num_phys_pages, 16, 2, 256] FP16 (uvec4) or INT8 (8320 B/page)
+    uint64_t gate_bda;        // [T, 4096] FP16 (uvec4)!
     uint64_t attn_out_f16_bda;// [T, 4096] FP16 (uvec4)
     uint64_t block_table_bda; // [max_slots, max_pages_per_seq] u32
     uint slot_id;
     uint start_pos;
     uint chunk_len;           // T
-    uint max_pages_per_seq;
+    uint max_pages_per_seq;   // MSB=1 -> INT8 KV
 } pc;
 
 shared uvec4     smem_Q[16 * 33];   // 8,448 B
@@ -55,12 +57,12 @@ void main() {
     Vec4Buf  qbuf = Vec4Buf(pc.q_out_bda);
     Uvec4Buf kc   = Uvec4Buf(pc.k_cache_bda);
     Uvec4Buf vc   = Uvec4Buf(pc.v_cache_bda);
-    Vec4Buf  gbuf = Vec4Buf(pc.gate_bda);
+    Uvec4Buf gbuf = Uvec4Buf(pc.gate_bda);
     Uvec4Buf obuf = Uvec4Buf(pc.attn_out_f16_bda);
     U32Buf   btab = U32Buf(pc.block_table_bda);
-    bool kv_int8  = (pc.max_pages_per_seq >> 31) != 0u;
+    bool kv_int8   = (pc.max_pages_per_seq >> 31) != 0u;
     uint max_pages = pc.max_pages_per_seq & 0x7FFFFFFFu;
-    uint bt_base  = pc.slot_id * max_pages;
+    uint bt_base   = pc.slot_id * max_pages;
 
     // 0. Load Q[q_start..q_start+q_cnt, h_q, 0..256] F32 -> FP16 into smem_Q (only 2 iters/thread!)
     for (uint i = 0u; i < 2u; i++) {
@@ -95,7 +97,7 @@ void main() {
     uint max_q_pos = pc.start_pos + q_start + q_cnt - 1u;
     uint last_page = max_q_pos >> 4;
     uint d_u4_base = sg * 4u; // 32 FP16 dims per Wave32 (only 2 WMMAs!)
-    const float kq_scale = 0.0625;
+    const float kq_scale_log2 = 0.0625 * 1.4426950408889634; // (1/sqrt(256)) * log2(e)
 
     for (uint lp = 0u; lp <= last_page; lp++) {
         uint phys_page   = btab.data[bt_base + lp];
@@ -144,7 +146,7 @@ void main() {
         // 3. Reduce 8 partials + Causal Mask + Online Softmax (16 lanes/row -> 1 col/lane!)
         uint cell = my_r * 16u + my_g;
         float sc = (smem_S[cell]        + smem_S[256u  + cell] + smem_S[512u  + cell] + smem_S[768u  + cell]
-                  + smem_S[1024u + cell]+ smem_S[1280u + cell] + smem_S[1536u + cell] + smem_S[1792u + cell]) * kq_scale;
+                  + smem_S[1024u + cell]+ smem_S[1280u + cell] + smem_S[1536u + cell] + smem_S[1792u + cell]) * kq_scale_log2;
         uint q_pos = pc.start_pos + q_start + my_r;
         if (my_r >= q_cnt || (kv_base_pos + my_g) > q_pos) sc = -1e30;
 
@@ -156,8 +158,8 @@ void main() {
 
         float old_m = smem_max[my_r];
         float new_m = max(old_m, row_m);
-        float corr  = (old_m < -1e29 || new_m < -1e29) ? 0.0 : exp(old_m - new_m);
-        float pval  = (sc > -1e29 && new_m > -1e29) ? exp(sc - new_m) : 0.0;
+        float corr  = (old_m < -1e29 || new_m < -1e29) ? 0.0 : exp2(old_m - new_m);
+        float pval  = (sc > -1e29 && new_m > -1e29) ? exp2(sc - new_m) : 0.0;
 
         float tile_sum = pval;
         tile_sum += subgroupShuffleXor(tile_sum, 8u);
@@ -231,16 +233,16 @@ void main() {
         }
     }
 
-    // 6. Normalize + sigmoid(gate) + coalesced 128-bit FP16 store!
+    // 6. Normalize + sigmoid(gate_f16) + coalesced 128-bit FP16 store!
     if (my_r < q_cnt) {
         float inv_sum = 1.0 / smem_sum[my_r];
         uint tok_idx  = q_start + my_r;
-        uint gbase    = tok_idx * 1024u + h_q * 64u;
-        uint obase    = tok_idx * 512u  + h_q * 32u;
+        uint obase    = tok_idx * 512u + h_q * 32u;
 
         // Pass 0 cols (0..127 -> uvec4 0..15)
-        vec4 g0 = gbuf.data[gbase + my_g * 2u + 0u];
-        vec4 g1 = gbuf.data[gbase + my_g * 2u + 1u];
+        uvec4 gr0 = gbuf.data[obase + my_g];
+        vec4 g0 = vec4(unpackHalf2x16(gr0.x), unpackHalf2x16(gr0.y));
+        vec4 g1 = vec4(unpackHalf2x16(gr0.z), unpackHalf2x16(gr0.w));
         vec4 o0 = (o_acc0 * inv_sum) * vec4(sigmoid(g0.x), sigmoid(g0.y), sigmoid(g0.z), sigmoid(g0.w));
         vec4 o1 = (o_acc1 * inv_sum) * vec4(sigmoid(g1.x), sigmoid(g1.y), sigmoid(g1.z), sigmoid(g1.w));
         obuf.data[obase + my_g] = uvec4(
@@ -250,8 +252,9 @@ void main() {
 
         // Pass 1 cols (128..255 -> uvec4 16..31)
         uint c1 = 16u + my_g;
-        vec4 g2 = gbuf.data[gbase + c1 * 2u + 0u];
-        vec4 g3 = gbuf.data[gbase + c1 * 2u + 1u];
+        uvec4 gr1 = gbuf.data[obase + c1];
+        vec4 g2 = vec4(unpackHalf2x16(gr1.x), unpackHalf2x16(gr1.y));
+        vec4 g3 = vec4(unpackHalf2x16(gr1.z), unpackHalf2x16(gr1.w));
         vec4 o2 = (o_acc2 * inv_sum) * vec4(sigmoid(g2.x), sigmoid(g2.y), sigmoid(g2.z), sigmoid(g2.w));
         vec4 o3 = (o_acc3 * inv_sum) * vec4(sigmoid(g3.x), sigmoid(g3.y), sigmoid(g3.z), sigmoid(g3.w));
         obuf.data[obase + c1] = uvec4(
