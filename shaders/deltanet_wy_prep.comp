@@ -1,0 +1,287 @@
+#version 460
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+// Chunkwise Parallel WY Gated DeltaNet Stage 0 (CHUNK = 32, FP16->FP32 WMMA):
+//   - Dispatch (32, num_chunks, 1) x 128 threads (4 Wave32s/WG)
+//   - Per (head, chunk) of up to 32 tokens:
+//     1. Computes cumulative log-decay G[r] = sum_{m<=r} ln(alpha_m) (<= 0, zero overflow)
+//     2. Computes KK^T and QK^T via 16x16x16 FP16 WMMA -> builds A[r,j] (j<r) and M[r,j] (j<=r)
+//     3. Inverts unit lower-triangular T = (I + A)^{-1} in exact FP32 (32 parallel cols, 0 barriers!)
+//     4. Computes W = T * K_{beta,g} and U = T * V_beta via 16x16x16 FP16 WMMA
+//     5. Outputs W_f16, U_f16, Q_tilde_f16, K_tilde_f16, M_f16, chunk_decay_f32!
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4Buf { vec4 data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Uvec4Buf         { uvec4 data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  buffer F32Buf           { float data[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint64_t conv_out_bda; // [T, 8192] F32: Q[16,128] | K[16,128] | V[32,128]
+    uint64_t gate_bda;     // [T, 64]   F32: [alpha, beta] x 32 heads
+    uint64_t w_f16_bda;    // [32 * num_chunks, 32, 128] FP16 (uvec4 stride 16)
+    uint64_t u_f16_bda;    // [32 * num_chunks, 32, 128] FP16
+    uint64_t qt_f16_bda;   // [32 * num_chunks, 32, 128] FP16
+    uint64_t kt_f16_bda;   // [32 * num_chunks, 32, 128] FP16
+    uint64_t m_f16_bda;    // [32 * num_chunks, 32, 32]  FP16 (uvec4 stride 4)
+    uint64_t decay_bda;    // [32 * num_chunks]          F32
+    uint chunk_len;        // Total T
+    uint num_chunks;       // (T + 31) / 32
+} pc;
+
+shared uvec4 smem_K[32 * 17];   // 8.50 KiB: K[32, 128] FP16
+shared uvec4 smem_X[32 * 17];   // 8.50 KiB: Q -> K_{beta,g} -> V_beta [32, 128] FP16
+shared float smem_A[32 * 32];   // 4.00 KiB: KK^T / A, later reused for W/U staging
+shared float smem_T[32 * 33];   // 4.13 KiB: T = (I + A)^{-1} FP32 (padded stride 33)
+shared uvec4 smem_Tf[32 * 5];   // 2.50 KiB: T packed FP16 for WMMA
+shared float smem_G[32];        // 128 B
+shared float smem_beta[32];     // 128 B
+
+void main() {
+    uint head = gl_WorkGroupID.x; // 0..31
+    uint ch   = gl_WorkGroupID.y; // 0..num_chunks-1
+    uint qk_h = head & 15u;
+    uint tid  = gl_LocalInvocationID.x; // 0..127
+    uint sg   = gl_SubgroupID;          // 0..3
+
+    uint t_start = ch * 32u;
+    uint c_len   = min(32u, pc.chunk_len - t_start);
+    uint hc_idx  = head * pc.num_chunks + ch;
+
+    Vec4Buf  qkbuf = Vec4Buf(pc.conv_out_bda);
+    F32Buf   gbuf  = F32Buf(pc.gate_bda);
+    Uvec4Buf w_out = Uvec4Buf(pc.w_f16_bda);
+    Uvec4Buf u_out = Uvec4Buf(pc.u_f16_bda);
+    Uvec4Buf qt_out= Uvec4Buf(pc.qt_f16_bda);
+    Uvec4Buf kt_out= Uvec4Buf(pc.kt_f16_bda);
+    Uvec4Buf m_out = Uvec4Buf(pc.m_f16_bda);
+
+    // 1. Load alpha, beta and compute cumulative log-decay G[0..31]
+    if (tid == 0u) {
+        float acc_g = 0.0;
+        for (uint r = 0u; r < 32u; r++) {
+            if (r < c_len) {
+                uint goff = (t_start + r) * 64u + head * 2u;
+                float a = max(gbuf.data[goff + 0u], 1e-30);
+                float b = gbuf.data[goff + 1u];
+                acc_g += log(a);
+                smem_G[r]    = acc_g;
+                smem_beta[r] = b;
+            } else {
+                smem_G[r]    = acc_g;
+                smem_beta[r] = 0.0;
+            }
+        }
+        F32Buf(pc.decay_bda).data[hc_idx] = exp(acc_g);
+    }
+    barrier();
+
+    float g_end = smem_G[31];
+
+    // 2. Load K[32, 128] -> smem_K, Q[32, 128] -> smem_X, and emit Q_tilde & K_tilde immediately!
+    //    32 rows x 16 uvec4s = 512 uvec4s -> 4 uvec4s per thread!
+    uint out_base_u4 = hc_idx * (32u * 16u);
+    for (uint i = tid; i < 512u; i += 128u) {
+        uint r = i >> 4;    // 0..31
+        uint c = i & 15u;   // 0..15 (8 elems each)
+        uvec4 kf = uvec4(0u);
+        uvec4 qf = uvec4(0u);
+        uvec4 ktf = uvec4(0u);
+        uvec4 qtf = uvec4(0u);
+        if (r < c_len) {
+            uint cv4 = (t_start + r) * 2048u;
+            vec4 k0 = qkbuf.data[cv4 + 512u + qk_h * 32u + c * 2u + 0u];
+            vec4 k1 = qkbuf.data[cv4 + 512u + qk_h * 32u + c * 2u + 1u];
+            vec4 q0 = qkbuf.data[cv4 +        qk_h * 32u + c * 2u + 0u];
+            vec4 q1 = qkbuf.data[cv4 +        qk_h * 32u + c * 2u + 1u];
+            kf = uvec4(packHalf2x16(k0.xy), packHalf2x16(k0.zw), packHalf2x16(k1.xy), packHalf2x16(k1.zw));
+            qf = uvec4(packHalf2x16(q0.xy), packHalf2x16(q0.zw), packHalf2x16(q1.xy), packHalf2x16(q1.zw));
+
+            float eg = exp(smem_G[r]);
+            float ek = exp(g_end - smem_G[r]);
+            vec4 qt0 = q0 * eg, qt1 = q1 * eg;
+            vec4 kt0 = k0 * ek, kt1 = k1 * ek;
+            qtf = uvec4(packHalf2x16(qt0.xy), packHalf2x16(qt0.zw), packHalf2x16(qt1.xy), packHalf2x16(qt1.zw));
+            ktf = uvec4(packHalf2x16(kt0.xy), packHalf2x16(kt0.zw), packHalf2x16(kt1.xy), packHalf2x16(kt1.zw));
+        }
+        smem_K[r * 17u + c] = kf;
+        smem_X[r * 17u + c] = qf;
+        qt_out.data[out_base_u4 + i] = qtf;
+        kt_out.data[out_base_u4 + i] = ktf;
+    }
+    barrier();
+
+    // 3. WMMA: QK^T ([32,128] x [128,32]) -> M_f16[32, 32] (j <= r masked by exp(G[r] - G[j]))!
+    //    4 Wave32s cover 2x2 grid of 16x16 tiles: sg_r = sg >> 1, sg_c = sg & 1
+    uint sg_r = sg >> 1;
+    uint sg_c = sg & 1u;
+    {
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc =
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+        for (uint kt = 0u; kt < 8u; kt++) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> mA;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mB;
+            coopMatLoad(mA, smem_X, (sg_r * 16u) * 17u + kt * 2u, 17u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(mB, smem_K, (sg_c * 16u) * 17u + kt * 2u, 17u, gl_CooperativeMatrixLayoutColumnMajor);
+            acc = coopMatMulAdd(mA, mB, acc);
+        }
+        coopMatStore(acc, smem_A, (sg_r * 16u) * 32u + sg_c * 16u, 32u, gl_CooperativeMatrixLayoutRowMajor);
+    }
+    barrier();
+
+    // Mask & scale M[r, j] = (j <= r && r < c_len) ? exp(G[r] - G[j]) * (q_r . k_j) : 0 -> write M_f16!
+    // 32 rows x 4 uvec4s = 128 uvec4s -> EXACTLY 1 uvec4 per thread!
+    {
+        uint r = tid >> 2;         // 0..31
+        uint c8 = (tid & 3u) * 8u; // 0, 8, 16, 24
+        float gr = smem_G[r];
+        float vals[8];
+        for (uint e = 0u; e < 8u; e++) {
+            uint j = c8 + e;
+            vals[e] = (r < c_len && j <= r) ? (smem_A[r * 32u + j] * exp(gr - smem_G[j])) : 0.0;
+        }
+        m_out.data[hc_idx * 128u + tid] = uvec4(
+            packHalf2x16(vec2(vals[0], vals[1])),
+            packHalf2x16(vec2(vals[2], vals[3])),
+            packHalf2x16(vec2(vals[4], vals[5])),
+            packHalf2x16(vec2(vals[6], vals[7]))
+        );
+    }
+    barrier();
+
+    // 4. WMMA: KK^T ([32,128] x [128,32]) -> strictly lower-triangular A[r, j] = beta[r]*exp(G[r]-G[j])*(k_r.k_j)
+    {
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc =
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+        for (uint kt = 0u; kt < 8u; kt++) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> mA;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mB;
+            coopMatLoad(mA, smem_K, (sg_r * 16u) * 17u + kt * 2u, 17u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(mB, smem_K, (sg_c * 16u) * 17u + kt * 2u, 17u, gl_CooperativeMatrixLayoutColumnMajor);
+            acc = coopMatMulAdd(mA, mB, acc);
+        }
+        coopMatStore(acc, smem_A, (sg_r * 16u) * 32u + sg_c * 16u, 32u, gl_CooperativeMatrixLayoutRowMajor);
+    }
+    barrier();
+
+    for (uint i = tid; i < 1024u; i += 128u) {
+        uint r = i >> 5;
+        uint j = i & 31u;
+        smem_A[i] = (r < c_len && j < r) ? (smem_beta[r] * exp(smem_G[r] - smem_G[j]) * smem_A[i]) : 0.0;
+    }
+    barrier();
+
+    // 5. Exact FP32 Unit Lower-Triangular Inversion T = (I + A)^{-1} (32 parallel columns, 0 barriers!)
+    //    Meanwhile, threads 0..127 also build K_{beta,g} into smem_X right after!
+    if (tid < 32u) {
+        uint c = tid;
+        for (uint r = 0u; r < c; r++) smem_T[r * 33u + c] = 0.0;
+        smem_T[c * 33u + c] = 1.0;
+        for (uint r = c + 1u; r < 32u; r++) {
+            float s = 0.0;
+            for (uint j = c; j < r; j++) {
+                s = fma(smem_A[r * 32u + j], smem_T[j * 33u + c], s);
+            }
+            smem_T[r * 33u + c] = -s;
+        }
+    }
+    // Prepare K_{beta,g}[32, 128] in smem_X simultaneously (disjoint from smem_A/smem_T!)
+    for (uint i = tid; i < 512u; i += 128u) {
+        uint r = i >> 4;
+        uint c = i & 15u;
+        uvec4 kf = smem_K[r * 17u + c];
+        float s_bg = smem_beta[r] * exp(smem_G[r]);
+        vec4 k0 = vec4(unpackHalf2x16(kf.x), unpackHalf2x16(kf.y)) * s_bg;
+        vec4 k1 = vec4(unpackHalf2x16(kf.z), unpackHalf2x16(kf.w)) * s_bg;
+        smem_X[r * 17u + c] = uvec4(packHalf2x16(k0.xy), packHalf2x16(k0.zw), packHalf2x16(k1.xy), packHalf2x16(k1.zw));
+    }
+    barrier();
+
+    // Pack smem_T -> smem_Tf (FP16 uvec4, 128 uvec4s = 1 per thread!)
+    {
+        uint r = tid >> 2;
+        uint c = tid & 3u;
+        uint tb = r * 33u + c * 8u;
+        smem_Tf[r * 5u + c] = uvec4(
+            packHalf2x16(vec2(smem_T[tb + 0u], smem_T[tb + 1u])),
+            packHalf2x16(vec2(smem_T[tb + 2u], smem_T[tb + 3u])),
+            packHalf2x16(vec2(smem_T[tb + 4u], smem_T[tb + 5u])),
+            packHalf2x16(vec2(smem_T[tb + 6u], smem_T[tb + 7u]))
+        );
+    }
+    barrier();
+
+    // 6. WMMA: W = T * K_{beta,g} ([32, 32] x [32, 128] -> W_f16[32, 128])
+    //    4 Wave32s: each wave computes 32 rows x 32 cols (2x2 tiles of 16x16), flushed 2x32 cols at a time!
+    //    Even simpler: loop col_blk = 0..3 (32 cols/iter), all 4 waves compute 2x2 grid of 16x16 -> smem_A -> write!
+    for (uint cblk = 0u; cblk < 4u; cblk++) {
+        uint col_u4 = cblk * 4u + sg_c * 2u;
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc =
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+        for (uint kt = 0u; kt < 2u; kt++) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> mA;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mB;
+            coopMatLoad(mA, smem_Tf, (sg_r * 16u) * 5u + kt * 2u, 5u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(mB, smem_X,  (kt * 16u) * 17u + col_u4,  17u, gl_CooperativeMatrixLayoutRowMajor);
+            acc = coopMatMulAdd(mA, mB, acc);
+        }
+        coopMatStore(acc, smem_A, (sg_r * 16u) * 32u + sg_c * 16u, 32u, gl_CooperativeMatrixLayoutRowMajor);
+        barrier();
+        // Pack 32x32 floats in smem_A -> 128 uvec4s (1 per thread!) into w_out
+        uint r = tid >> 2;
+        uint c = tid & 3u;
+        uint sb = r * 32u + c * 8u;
+        w_out.data[out_base_u4 + r * 16u + cblk * 4u + c] = uvec4(
+            packHalf2x16(vec2(smem_A[sb + 0u], smem_A[sb + 1u])),
+            packHalf2x16(vec2(smem_A[sb + 2u], smem_A[sb + 3u])),
+            packHalf2x16(vec2(smem_A[sb + 4u], smem_A[sb + 5u])),
+            packHalf2x16(vec2(smem_A[sb + 6u], smem_A[sb + 7u]))
+        );
+        barrier();
+    }
+
+    // 7. Load V_beta[32, 128] into smem_X, then WMMA: U = T * V_beta -> U_f16[32, 128]!
+    for (uint i = tid; i < 512u; i += 128u) {
+        uint r = i >> 4;
+        uint c = i & 15u;
+        uvec4 vf = uvec4(0u);
+        if (r < c_len) {
+            uint cv4 = (t_start + r) * 2048u + 1024u + head * 32u;
+            float b = smem_beta[r];
+            vec4 v0 = qkbuf.data[cv4 + c * 2u + 0u] * b;
+            vec4 v1 = qkbuf.data[cv4 + c * 2u + 1u] * b;
+            vf = uvec4(packHalf2x16(v0.xy), packHalf2x16(v0.zw), packHalf2x16(v1.xy), packHalf2x16(v1.zw));
+        }
+        smem_X[r * 17u + c] = vf;
+    }
+    barrier();
+
+    for (uint cblk = 0u; cblk < 4u; cblk++) {
+        uint col_u4 = cblk * 4u + sg_c * 2u;
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc =
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+        for (uint kt = 0u; kt < 2u; kt++) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> mA;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mB;
+            coopMatLoad(mA, smem_Tf, (sg_r * 16u) * 5u + kt * 2u, 5u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(mB, smem_X,  (kt * 16u) * 17u + col_u4,  17u, gl_CooperativeMatrixLayoutRowMajor);
+            acc = coopMatMulAdd(mA, mB, acc);
+        }
+        coopMatStore(acc, smem_A, (sg_r * 16u) * 32u + sg_c * 16u, 32u, gl_CooperativeMatrixLayoutRowMajor);
+        barrier();
+        uint r = tid >> 2;
+        uint c = tid & 3u;
+        uint sb = r * 32u + c * 8u;
+        u_out.data[out_base_u4 + r * 16u + cblk * 4u + c] = uvec4(
+            packHalf2x16(vec2(smem_A[sb + 0u], smem_A[sb + 1u])),
+            packHalf2x16(vec2(smem_A[sb + 2u], smem_A[sb + 3u])),
+            packHalf2x16(vec2(smem_A[sb + 4u], smem_A[sb + 5u])),
+            packHalf2x16(vec2(smem_A[sb + 6u], smem_A[sb + 7u]))
+        );
+        barrier();
+    }
+}

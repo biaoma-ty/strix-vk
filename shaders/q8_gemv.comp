@@ -5,25 +5,18 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 
-// Multi-Wave32 Split-K BDA Fused Q8_T16x32 GEMV (8.50 bpp).
+// Multi-Wave32 Split-K 2x-Unrolled BDA Fused Q8_T16x32 GEMV (8.50 bpp)!
+//   - Spec ID 0: local_size_x (128 or 256)
+//   - Spec ID 1: FUSE_ARGMAX (0 = normal output; 1 = fused 16-row tile-argmax -> y_bda[n_tile] & expert_ids_bda[n_tile])
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 layout(local_size_x_id = 0) in;
+layout(constant_id = 1) const uint FUSE_ARGMAX = 0u;
 
-layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer QuantsBuf {
-    uvec4 data[];
-};
-layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer ScalesBuf {
-    float16_t data[];
-};
-layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4Buf {
-    vec4 data[];
-};
-layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer OutBuf {
-    float data[];
-};
-layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32Buf {
-    uint data[];
-};
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer QuantsBuf { uvec4 data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2)  readonly buffer ScalesBuf { float16_t data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4Buf   { vec4 data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  writeonly buffer OutBuf   { float data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  buffer U32Buf             { uint data[]; };
 
 layout(push_constant) uniform PushConstants {
     uint64_t quants_bda;
@@ -60,7 +53,7 @@ void main() {
 
     uint slot = gl_WorkGroupID.y;
     uint expert_id = 0u;
-    if (pc.expert_ids_bda != 0ul) {
+    if (FUSE_ARGMAX == 0u && pc.expert_ids_bda != 0ul) {
         expert_id = U32Buf(pc.expert_ids_bda).data[slot];
     }
 
@@ -76,8 +69,44 @@ void main() {
     uint x_base_vec4 = (slot * pc.stride_x_elems) >> 2;
     uint stride_k = num_sg * 2u;
 
-    float acc = 0.0;
-    for (uint kt = sg * 2u + half_k; kt < num_k_tiles; kt += stride_k) {
+    float acc0 = 0.0;
+    float acc1 = 0.0;
+
+    uint kt = sg * 2u + half_k;
+    for (; kt + stride_k < num_k_tiles; kt += stride_k * 2u) {
+        uint row_idx0 = (base_tile + kt) * 16u + row_in_tile;
+        uint row_idx1 = (base_tile + kt + stride_k) * 16u + row_in_tile;
+        uvec4 q0a = quants.data[row_idx0 * 2u + 0u];
+        uvec4 q0b = quants.data[row_idx0 * 2u + 1u];
+        uvec4 q1a = quants.data[row_idx1 * 2u + 0u];
+        uvec4 q1b = quants.data[row_idx1 * 2u + 1u];
+        float sc0 = float(scales.data[row_idx0]);
+        float sc1 = float(scales.data[row_idx1]);
+
+        uint xv0 = x_base_vec4 + kt * 8u;
+        float s0 = dot_u32_i8(q0a.x, xbuf.data[xv0 + 0u])
+                 + dot_u32_i8(q0a.y, xbuf.data[xv0 + 1u])
+                 + dot_u32_i8(q0a.z, xbuf.data[xv0 + 2u])
+                 + dot_u32_i8(q0a.w, xbuf.data[xv0 + 3u])
+                 + dot_u32_i8(q0b.x, xbuf.data[xv0 + 4u])
+                 + dot_u32_i8(q0b.y, xbuf.data[xv0 + 5u])
+                 + dot_u32_i8(q0b.z, xbuf.data[xv0 + 6u])
+                 + dot_u32_i8(q0b.w, xbuf.data[xv0 + 7u]);
+        acc0 = fma(s0, sc0, acc0);
+
+        uint xv1 = x_base_vec4 + (kt + stride_k) * 8u;
+        float s1 = dot_u32_i8(q1a.x, xbuf.data[xv1 + 0u])
+                 + dot_u32_i8(q1a.y, xbuf.data[xv1 + 1u])
+                 + dot_u32_i8(q1a.z, xbuf.data[xv1 + 2u])
+                 + dot_u32_i8(q1a.w, xbuf.data[xv1 + 3u])
+                 + dot_u32_i8(q1b.x, xbuf.data[xv1 + 4u])
+                 + dot_u32_i8(q1b.y, xbuf.data[xv1 + 5u])
+                 + dot_u32_i8(q1b.z, xbuf.data[xv1 + 6u])
+                 + dot_u32_i8(q1b.w, xbuf.data[xv1 + 7u]);
+        acc1 = fma(s1, sc1, acc1);
+    }
+
+    for (; kt < num_k_tiles; kt += stride_k) {
         uint row_idx = (base_tile + kt) * 16u + row_in_tile;
         uvec4 q0 = quants.data[row_idx * 2u + 0u];
         uvec4 q1 = quants.data[row_idx * 2u + 1u];
@@ -92,22 +121,46 @@ void main() {
                 + dot_u32_i8(q1.y, xbuf.data[xv + 5u])
                 + dot_u32_i8(q1.z, xbuf.data[xv + 6u])
                 + dot_u32_i8(q1.w, xbuf.data[xv + 7u]);
-        acc = fma(s, sc, acc);
+        acc0 = fma(s, sc, acc0);
     }
 
+    float acc = acc0 + acc1;
     acc += subgroupShuffleXor(acc, 16u);
     if (lane < 16u) {
         smem_k[sg][lane] = acc;
     }
     barrier();
-    if (tid < 16u) {
-        uint out_row = n_tile * 16u + tid;
-        if (out_row < pc.n) {
-            float tot = 0.0;
-            for (uint s = 0u; s < num_sg; s++) {
-                tot += smem_k[s][tid];
+
+    if (FUSE_ARGMAX == 1u) {
+        if (sg == 0u) {
+            uint out_row = n_tile * 16u + (lane & 15u);
+            float v = -3.4e38;
+            if (lane < 16u && out_row < pc.n) {
+                float tot = 0.0;
+                for (uint s = 0u; s < num_sg; s++) tot += smem_k[s][lane];
+                v = tot;
             }
-            OutBuf(pc.y_bda).data[slot * pc.n + out_row] = tot;
+            uint best_i = out_row;
+            for (uint off = 8u; off >= 1u; off >>= 1u) {
+                float ov = subgroupShuffleXor(v, off);
+                uint  oi = subgroupShuffleXor(best_i, off);
+                if (ov > v || (ov == v && oi < best_i)) { v = ov; best_i = oi; }
+            }
+            if (lane == 0u) {
+                OutBuf(pc.y_bda).data[n_tile] = v;
+                U32Buf(pc.expert_ids_bda).data[n_tile] = best_i;
+            }
+        }
+    } else {
+        if (tid < 16u) {
+            uint out_row = n_tile * 16u + tid;
+            if (out_row < pc.n) {
+                float tot = 0.0;
+                for (uint s = 0u; s < num_sg; s++) {
+                    tot += smem_k[s][tid];
+                }
+                OutBuf(pc.y_bda).data[slot * pc.n + out_row] = tot;
+            }
         }
     }
 }

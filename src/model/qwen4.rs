@@ -23,6 +23,7 @@ const MOE_ROUTER_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/spv/moe_
 const MOE_GATE_UP_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/spv/moe_gate_up_silu.spv"));
 const MOE_DOWN_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/spv/moe_down_reduce.spv"));
 const ARGMAX_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/spv/argmax.spv"));
+const ARGMAX_BATCH_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/spv/argmax_batch.spv"));
 
 // Push constant structs matching shaders byte-for-byte
 #[repr(C)]
@@ -170,6 +171,16 @@ struct ArgmaxPc {
     vocab_size: u32,
 }
 
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct ArgmaxBatchPc {
+    part_val_bda: u64,
+    part_idx_bda: u64,
+    out_ids_bda: u64,
+    num_n_blocks: u32,
+    _pad: u32,
+}
+
 /// Chunked zero-copy UMA arena respecting `maxBufferSize = 2.00 GiB`.
 pub(crate) struct WeightArena {
     pub(crate) slabs: Vec<UmaBuffer>,
@@ -307,28 +318,35 @@ pub struct Qwen4Config {
 struct Pipelines {
     q4_gemv_128: ComputePipeline,
     q4_gemv_256: ComputePipeline,
+    q4_gemv_argmax: ComputePipeline,
     q8_gemv: ComputePipeline,
-    hc_fused: ComputePipeline,
+    q8_gemv_argmax: ComputePipeline,
+    hc_fused: [ComputePipeline; 5],
     ple_ops: ComputePipeline,
     deltanet_pre: ComputePipeline,
     deltanet_step: ComputePipeline,
-    qsa_ops: ComputePipeline,
+    qsa_ops_pre: ComputePipeline,
+    qsa_ops_attn: ComputePipeline,
     moe_router: ComputePipeline,
     moe_gate_up: ComputePipeline,
     moe_down: ComputePipeline,
     argmax: ComputePipeline,
+    argmax_batch: ComputePipeline,
 }
 
 struct ScratchBuffers {
     buf: UmaBuffer,
+    host_buf: UmaBuffer,   // HOST_CACHED UMA for step_meta, emb, ple_emb, out_id (zero WC stalls!)
     logits_buf: UmaBuffer, // HOST_CACHED UMA (~1 MiB) for sub-0.2ms CPU temperature/top-p sampling!
-    // Offsets into scratch buffer (all 256-byte aligned)
+    // Offsets into host_buf (all 256-byte aligned)
     step_meta_off: u64, // [pos: u32, step_seed: u32]
     emb_off: u64,       // [2048] F32
     ple_emb_off: u64,   // [2048] F32
+    out_id_off: u64,    // [1] u32
+    // Offsets into buf (all 256-byte aligned)
     res_hc_off: u64,    // [8192] F32
     xn_off: u64,        // [8192] F32
-    lo_inject_off: u64, // [260]  F32
+    lo_inject_off: u64, // [260*8 + 4] F32
     cur_off: u64,       // [2048] F32
     block_out_off: u64, // [2048] F32
     ple_key_off: u64,   // [8192] F32
@@ -347,28 +365,28 @@ struct ScratchBuffers {
     moe_ids_off: u64,   // [8] u32
     moe_w_off: u64,     // [9] F32
     moe_mid_off: u64,   // [9 * 512] F32
-    am_val_off: u64,    // [256] F32
-    am_idx_off: u64,    // [256] u32
-    out_id_off: u64,    // [1] u32
+    am_val_off: u64,    // [num_lm_tiles] F32
+    am_idx_off: u64,    // [num_lm_tiles] u32
 }
 
 pub(crate) struct StateBuffers {
-    pub(crate) deltanet_states: UmaBuffer,  // 30 layers x 524,288 x (2 or 4 bytes)
+    pub(crate) deltanet_states: UmaBuffer,  // 30 layers x deltanet_layer_stride bytes
     pub(crate) deltanet_layer_stride: u64,
-    pub(crate) deltanet_conv: UmaBuffer,    // 30 layers x 3 x 8192 x 4 bytes
+    pub(crate) deltanet_conv: UmaBuffer,    // 30 layers x 8192 x 8 bytes (packed uvec2 FP16 matching Path B!)
     pub(crate) ple_conv_hist: UmaBuffer,    // 9 x 8192 x 4 bytes
     pub(crate) qsa_k_cache: UmaBuffer,      // 10 layers x max_ctx x 2 x 256 x 2 bytes (F16)
     pub(crate) qsa_v_cache: UmaBuffer,      // 10 layers x max_ctx x 2 x 256 x 2 bytes (F16)
     pub(crate) qsa_layer_stride: u64,
-    pub(crate) deltanet_mode: u32,          // 0=FP32, 1=FP16, 2=BF16-RTN, 3=BF16-SR
+    pub(crate) deltanet_mode: u32,          // 0=FP32, 1=FP16, 2=BF16-RTN, 3=BF16-SR, 4=INT8-SR
 }
 
 /// Pre-recorded static Command Buffers for zero-overhead CPU submission on Windows WDDM!
 struct StaticExecution {
     cmd_pool: vk::CommandPool,
-    cb_prefill: vk::CommandBuffer, // 40 layers without LM head / argmax
-    cb_decode: vk::CommandBuffer,  // 40 layers + output_hc + output_head + argmax
-    query_pool: vk::QueryPool,     // 2 hardware timestamps
+    cb_prefill: vk::CommandBuffer,       // 40 layers without LM head / argmax
+    cb_decode: vk::CommandBuffer,        // 40 layers + output_hc + Fused Tile-Argmax LM head (greedy!)
+    cb_decode_logits: vk::CommandBuffer, // 40 layers + output_hc + full FP32 logits_buf + argmax (temp > 0!)
+    query_pool: vk::QueryPool,           // 2 hardware timestamps
     fence: vk::Fence,
 }
 
@@ -660,12 +678,7 @@ impl Qwen4Engine {
             cfg.hc_mult,
             cfg.vocab_size,
             cfg.ple_layer,
-            match deltanet_mode {
-                0 => "FP32",
-                1 => "FP16-RTN",
-                2 => "BF16-RTN",
-                _ => "BF16-SR",
-            },
+            crate::model::path_b::deltanet_mode_name(deltanet_mode),
             if output_q8 { "Q8_T16x32" } else { "Q4_T16x32" }
         );
 
@@ -802,32 +815,54 @@ impl Qwen4Engine {
             arena.slabs.len()
         );
 
-        // Compile high-occupancy Split-K pipelines (all Wave32!)
+        // Compile high-occupancy Split-K & mode-specialized pipelines (all Wave32!)
         let pipes = Pipelines {
-            q4_gemv_128: ComputePipeline::from_spv_with_spec(ctx, Q4_GEMV_SPV, std::mem::size_of::<GemvPc>() as u32, Some(32), Some(128))?,
-            q4_gemv_256: ComputePipeline::from_spv_with_spec(ctx, Q4_GEMV_SPV, std::mem::size_of::<GemvPc>() as u32, Some(32), Some(256))?,
-            q8_gemv: ComputePipeline::from_spv_with_spec(ctx, Q8_GEMV_SPV, std::mem::size_of::<GemvPc>() as u32, Some(32), Some(128))?,
-            hc_fused: ComputePipeline::from_spv_bytes(ctx, HC_FUSED_SPV, std::mem::size_of::<HcFusedPc>() as u32, Some(32))?,
+            q4_gemv_128: ComputePipeline::from_spv_with_specs(ctx, Q4_GEMV_SPV, std::mem::size_of::<GemvPc>() as u32, Some(32), &[(0, 128), (1, 0)])?,
+            q4_gemv_256: ComputePipeline::from_spv_with_specs(ctx, Q4_GEMV_SPV, std::mem::size_of::<GemvPc>() as u32, Some(32), &[(0, 256), (1, 0)])?,
+            q4_gemv_argmax: ComputePipeline::from_spv_with_specs(ctx, Q4_GEMV_SPV, std::mem::size_of::<GemvPc>() as u32, Some(32), &[(0, 128), (1, 1)])?,
+            q8_gemv: ComputePipeline::from_spv_with_specs(ctx, Q8_GEMV_SPV, std::mem::size_of::<GemvPc>() as u32, Some(32), &[(0, 128), (1, 0)])?,
+            q8_gemv_argmax: ComputePipeline::from_spv_with_specs(ctx, Q8_GEMV_SPV, std::mem::size_of::<GemvPc>() as u32, Some(32), &[(0, 128), (1, 1)])?,
+            hc_fused: [
+                ComputePipeline::from_spv_with_spec(ctx, HC_FUSED_SPV, std::mem::size_of::<HcFusedPc>() as u32, Some(32), Some(0))?,
+                ComputePipeline::from_spv_with_spec(ctx, HC_FUSED_SPV, std::mem::size_of::<HcFusedPc>() as u32, Some(32), Some(1))?,
+                ComputePipeline::from_spv_with_spec(ctx, HC_FUSED_SPV, std::mem::size_of::<HcFusedPc>() as u32, Some(32), Some(2))?,
+                ComputePipeline::from_spv_with_spec(ctx, HC_FUSED_SPV, std::mem::size_of::<HcFusedPc>() as u32, Some(32), Some(3))?,
+                ComputePipeline::from_spv_with_spec(ctx, HC_FUSED_SPV, std::mem::size_of::<HcFusedPc>() as u32, Some(32), Some(4))?,
+            ],
             ple_ops: ComputePipeline::from_spv_bytes(ctx, PLE_OPS_SPV, std::mem::size_of::<PleOpsPc>() as u32, Some(32))?,
             deltanet_pre: ComputePipeline::from_spv_bytes(ctx, DELTANET_PRE_SPV, std::mem::size_of::<DeltaNetPrePc>() as u32, Some(32))?,
-            deltanet_step: ComputePipeline::from_spv_bytes(ctx, DELTANET_STEP_SPV, std::mem::size_of::<DeltaNetStepFusedPc>() as u32, Some(32))?,
-            qsa_ops: ComputePipeline::from_spv_bytes(ctx, QSA_OPS_SPV, std::mem::size_of::<QsaOpsPc>() as u32, Some(32))?,
+            deltanet_step: ComputePipeline::from_spv_with_spec(ctx, DELTANET_STEP_SPV, std::mem::size_of::<DeltaNetStepFusedPc>() as u32, Some(32), Some(deltanet_mode))?,
+            qsa_ops_pre: ComputePipeline::from_spv_with_specs(ctx, QSA_OPS_SPV, std::mem::size_of::<QsaOpsPc>() as u32, Some(32), &[(0, 0), (1, 32)])?,
+            qsa_ops_attn: ComputePipeline::from_spv_with_specs(ctx, QSA_OPS_SPV, std::mem::size_of::<QsaOpsPc>() as u32, Some(32), &[(0, 1), (1, 256)])?,
             moe_router: ComputePipeline::from_spv_bytes(ctx, MOE_ROUTER_SPV, std::mem::size_of::<MoeRouterPc>() as u32, Some(32))?,
             moe_gate_up: ComputePipeline::from_spv_with_spec(ctx, MOE_GATE_UP_SPV, std::mem::size_of::<MoeGateUpPc>() as u32, Some(32), Some(256))?,
             moe_down: ComputePipeline::from_spv_bytes(ctx, MOE_DOWN_SPV, std::mem::size_of::<MoeDownPc>() as u32, Some(32))?,
             argmax: ComputePipeline::from_spv_bytes(ctx, ARGMAX_SPV, std::mem::size_of::<ArgmaxPc>() as u32, Some(32))?,
+            argmax_batch: ComputePipeline::from_spv_bytes(ctx, ARGMAX_BATCH_SPV, std::mem::size_of::<ArgmaxBatchPc>() as u32, Some(32))?,
         };
 
-        // Single contiguous scratch buffer (~1.5 MiB total!)
+        // HOST_CACHED UMA buffer for CPU-written & CPU-read fields (zero WC stalls!)
+        let mut h_cursor = 0u64;
+        let mut h_reserve = |bytes: usize| -> u64 {
+            let off = h_cursor;
+            h_cursor += (((bytes as u64) + 255) / 256) * 256;
+            off
+        };
+        let step_meta_off = h_reserve(16);
+        let emb_off = h_reserve(2048 * 4);
+        let ple_emb_off = h_reserve(2048 * 4);
+        let out_id_off = h_reserve(16);
+        let mut host_buf = alloc.alloc_host_cached(ctx, h_cursor)?;
+        host_buf.as_bytes_mut().fill(0);
+
+        // Single contiguous GPU scratch buffer (~0.6 MiB total!)
         let mut cursor = 0u64;
         let mut reserve = |bytes: usize| -> u64 {
             let off = cursor;
             cursor += (((bytes as u64) + 255) / 256) * 256;
             off
         };
-        let step_meta_off = reserve(16);
-        let emb_off = reserve(2048 * 4);
-        let ple_emb_off = reserve(2048 * 4);
+        let num_lm_tiles = ((cfg.vocab_size + 15) / 16).max(256);
         let res_hc_off = reserve(8192 * 4);
         let xn_off = reserve(8192 * 4);
         let lo_inject_off = reserve(2112 * 4); // [260 x 8] Split-K partials + [4] reduced inject!
@@ -849,9 +884,8 @@ impl Qwen4Engine {
         let moe_ids_off = reserve(8 * 4);
         let moe_w_off = reserve(9 * 4);
         let moe_mid_off = reserve(9 * 512 * 4);
-        let am_val_off = reserve(256 * 4);
-        let am_idx_off = reserve(256 * 4);
-        let out_id_off = reserve(16);
+        let am_val_off = reserve(num_lm_tiles * 4);
+        let am_idx_off = reserve(num_lm_tiles * 4);
 
         let mut scratch_buf = alloc.alloc_zero_copy(ctx, cursor)?;
         scratch_buf.as_bytes_mut().fill(0);
@@ -859,10 +893,12 @@ impl Qwen4Engine {
         logits_buf.as_bytes_mut().fill(0);
         let scratch = ScratchBuffers {
             buf: scratch_buf,
+            host_buf,
             logits_buf,
             step_meta_off,
             emb_off,
             ple_emb_off,
+            out_id_off,
             res_hc_off,
             xn_off,
             lo_inject_off,
@@ -886,16 +922,15 @@ impl Qwen4Engine {
             moe_mid_off,
             am_val_off,
             am_idx_off,
-            out_id_off,
         };
 
         // Recurrent + KV State Buffers
-        let dn_elem_bytes = if deltanet_mode == 0 { 4u64 } else { 2u64 };
-        let deltanet_layer_stride = 32 * 128 * 128 * dn_elem_bytes; // 1 MiB or 2 MiB
+        let deltanet_layer_stride = crate::model::path_b::deltanet_layer_stride(deltanet_mode) as u64;
         let mut deltanet_states = alloc.alloc_zero_copy(ctx, dn_idx as u64 * deltanet_layer_stride)?;
         deltanet_states.as_bytes_mut().fill(0);
 
-        let mut deltanet_conv = alloc.alloc_zero_copy(ctx, dn_idx as u64 * 3 * 8192 * 4)?;
+        // Unified packed uvec2 (4x FP16) DeltaNet Conv1D history matching Path B (zero conv_sync!)
+        let mut deltanet_conv = alloc.alloc_zero_copy(ctx, dn_idx as u64 * 8192 * 8)?;
         deltanet_conv.as_bytes_mut().fill(0);
 
         let mut ple_conv_hist = alloc.alloc_zero_copy(ctx, 9 * 8192 * 4)?;
@@ -918,7 +953,7 @@ impl Qwen4Engine {
             deltanet_mode,
         };
 
-        // Create persistent command pool + 2 pre-recorded static Command Buffers!
+        // Create persistent command pool + 3 pre-recorded static Command Buffers!
         let dev = &ctx.device;
         let cpci = vk::CommandPoolCreateInfo::default()
             .queue_family_index(ctx.compute_queue_family);
@@ -926,7 +961,7 @@ impl Qwen4Engine {
         let cbai = vk::CommandBufferAllocateInfo::default()
             .command_pool(cmd_pool)
             .level(vk::CommandBufferLevel::PRIMARY)
-            .command_buffer_count(2);
+            .command_buffer_count(3);
         let cbs = unsafe { dev.allocate_command_buffers(&cbai)? };
         let qpci = vk::QueryPoolCreateInfo::default()
             .query_type(vk::QueryType::TIMESTAMP)
@@ -938,6 +973,7 @@ impl Qwen4Engine {
             cmd_pool,
             cb_prefill: cbs[0],
             cb_decode: cbs[1],
+            cb_decode_logits: cbs[2],
             query_pool,
             fence,
         };
@@ -960,10 +996,11 @@ impl Qwen4Engine {
             token_history: Vec::with_capacity(max_ctx),
         };
 
-        // Pre-record both static Command Buffers ONCE! Zero CPU recording per token!
-        engine.record_static_cb(dev, engine.static_exec.cb_prefill, false)?;
-        engine.record_static_cb(dev, engine.static_exec.cb_decode, true)?;
-        println!("  Pre-recorded static 40-layer Path A Command Buffers (cb_prefill + cb_decode)");
+        // Pre-record all 3 static Command Buffers ONCE! Zero CPU recording per token!
+        engine.record_static_cb(dev, engine.static_exec.cb_prefill, false, false)?;
+        engine.record_static_cb(dev, engine.static_exec.cb_decode, true, false)?;
+        engine.record_static_cb(dev, engine.static_exec.cb_decode_logits, true, true)?;
+        println!("  Pre-recorded static 40-layer Path A Command Buffers (prefill + fused-argmax decode + sampled decode)");
 
         Ok(engine)
     }
@@ -976,6 +1013,7 @@ impl Qwen4Engine {
             + self.state.qsa_k_cache.size
             + self.state.qsa_v_cache.size
             + self.scratch.buf.size
+            + self.scratch.host_buf.size
             + self.scratch.logits_buf.size
     }
 
@@ -1017,34 +1055,29 @@ impl Qwen4Engine {
         }
         let logits = self.logits_slice();
         let k = top_k.clamp(1, 256);
-        let mut best: Vec<(f32, u32)> = Vec::with_capacity(k + 1);
-        let mut min_val = f32::NEG_INFINITY;
-        let mut min_pos = 0usize;
-
-        for (id, &val) in logits.iter().enumerate() {
-            if best.len() < k {
-                best.push((val, id as u32));
-                if best.len() == k {
-                    min_val = best[0].0;
-                    min_pos = 0;
-                    for (j, &(v, _)) in best.iter().enumerate() {
-                        if v < min_val {
-                            min_val = v;
-                            min_pos = j;
-                        }
-                    }
-                }
-            } else if val > min_val {
-                best[min_pos] = (val, id as u32);
-                min_val = best[0].0;
-                min_pos = 0;
-                for (j, &(v, _)) in best.iter().enumerate() {
-                    if v < min_val {
-                        min_val = v;
-                        min_pos = j;
-                    }
-                }
+        // Fast O(V) threshold pre-filter using max logit (eliminates O(V*k) linear scans!):
+        // Any token below (max_l - 12.0 * temp) has exp(-12) < 6e-6 probability and can never enter top-p!
+        let mut max_l = f32::NEG_INFINITY;
+        for &v in logits {
+            if v > max_l {
+                max_l = v;
             }
+        }
+        let thresh = max_l - 12.0 * temp;
+        let mut best: Vec<(f32, u32)> = Vec::with_capacity(k * 2);
+        for (id, &val) in logits.iter().enumerate() {
+            if val >= thresh {
+                best.push((val, id as u32));
+            }
+        }
+        if best.is_empty() {
+            return argmax_id;
+        }
+        if best.len() > k {
+            best.select_nth_unstable_by(k - 1, |a, b| {
+                b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal)
+            });
+            best.truncate(k);
         }
         best.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
         let max_l = best[0].0;
@@ -1114,7 +1147,7 @@ impl Qwen4Engine {
 
     /// CPU zero-copy lookup of token_embd (1.15 KiB) + 16 PLE n-gram rows (1.4 KiB) + StepMeta -> UMA!
     fn prepare_token_inputs(&mut self, tok: u32, pos: u32) -> Result<()> {
-        let base_ptr = self.scratch.buf.as_bytes_mut();
+        let base_ptr = self.scratch.host_buf.as_bytes_mut();
 
         // 0. Write dynamic GPU StepMeta = [pos, step_seed]
         let meta_dst = bytemuck::cast_slice_mut::<u8, u32>(
@@ -1222,7 +1255,7 @@ impl Qwen4Engine {
         }
     }
 
-    /// Ultra-Fused HC Mix (3 dispatches + 3 barriers, with optional previous block_out HC combine fused into mode 0!).
+    /// Ultra-Fused HC Mix (3 dispatches + 3 barriers, with specialized pipelines & optional fused HC combine!).
     fn record_hc_fused_mix(
         &self,
         dev: &ash::Device,
@@ -1232,7 +1265,6 @@ impl Qwen4Engine {
     ) {
         let s = self.scratch.buf.bda;
         let eps = self.cfg.rms_eps;
-        let p = &self.pipes.hc_fused;
 
         // Mode 0: (Optional HC Combine of previous block_out) + Grouped 4-Stream RMSNorm -> xn[8192]
         let inject_bda = s + self.scratch.lo_inject_off + 260 * 8 * 4;
@@ -1248,8 +1280,9 @@ impl Qwen4Engine {
             eps,
         };
         unsafe {
-            dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, p.pipeline);
-            dev.cmd_push_constants(cb, p.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&pc0));
+            let p0 = &self.pipes.hc_fused[0];
+            dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, p0.pipeline);
+            dev.cmd_push_constants(cb, p0.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&pc0));
             dev.cmd_dispatch(cb, 4, 1, 1);
         }
         GpuProfiler::insert_compute_barrier(dev, cb);
@@ -1267,7 +1300,9 @@ impl Qwen4Engine {
             eps,
         };
         unsafe {
-            dev.cmd_push_constants(cb, p.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&pc1));
+            let p1 = &self.pipes.hc_fused[1];
+            dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, p1.pipeline);
+            dev.cmd_push_constants(cb, p1.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&pc1));
             dev.cmd_dispatch(cb, (hc.down_inject.n + 15) / 16, 8, 1);
         }
         GpuProfiler::insert_compute_barrier(dev, cb);
@@ -1280,12 +1315,14 @@ impl Qwen4Engine {
             d_bda: s + self.scratch.xn_off,
             e_bda: s + self.scratch.cur_off,
             mode: 2,
-            n: hc.down_inject.n, // 260 (layer HC -> writes inject) or 256 (output_hc -> no inject)
+            n: hc.down_inject.n,
             k: hc.up.k,
             eps,
         };
         unsafe {
-            dev.cmd_push_constants(cb, p.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&pc2));
+            let p2 = &self.pipes.hc_fused[2];
+            dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, p2.pipeline);
+            dev.cmd_push_constants(cb, p2.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&pc2));
             dev.cmd_dispatch(cb, 128, 1, 1);
         }
         GpuProfiler::insert_compute_barrier(dev, cb);
@@ -1293,7 +1330,7 @@ impl Qwen4Engine {
 
     fn record_hc_standalone_combine(&self, dev: &ash::Device, cb: vk::CommandBuffer) {
         let s = self.scratch.buf.bda;
-        let p = &self.pipes.hc_fused;
+        let p = &self.pipes.hc_fused[4];
         let pc = HcFusedPc {
             a_bda: s + self.scratch.res_hc_off,
             b_bda: 0,
@@ -1308,7 +1345,7 @@ impl Qwen4Engine {
         unsafe {
             dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, p.pipeline);
             dev.cmd_push_constants(cb, p.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&pc));
-            dev.cmd_dispatch(cb, 32, 1, 1);
+            dev.cmd_dispatch(cb, 8, 1, 1);
         }
         GpuProfiler::insert_compute_barrier(dev, cb);
     }
@@ -1318,16 +1355,18 @@ impl Qwen4Engine {
         dev: &ash::Device,
         cb: vk::CommandBuffer,
         compute_logits: bool,
+        write_full_logits: bool,
         mut on_mark: impl FnMut(vk::CommandBuffer, &'static str),
     ) {
         let s = self.scratch.buf.bda;
+        let h = self.scratch.host_buf.bda;
         let eps = self.cfg.rms_eps;
         let freq_base = self.cfg.rope_freq_base;
 
         unsafe {
-            // 0. Init 4-stream res_hc from token_embd
+            // 0. Vectorized 128-bit Init 4-stream res_hc from token_embd (HOST_CACHED)
             let pc_init = HcFusedPc {
-                a_bda: s + self.scratch.emb_off,
+                a_bda: h + self.scratch.emb_off,
                 b_bda: s + self.scratch.res_hc_off,
                 c_bda: 0,
                 d_bda: 0,
@@ -1337,9 +1376,10 @@ impl Qwen4Engine {
                 k: 0,
                 eps,
             };
-            dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipes.hc_fused.pipeline);
-            dev.cmd_push_constants(cb, self.pipes.hc_fused.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&pc_init));
-            dev.cmd_dispatch(cb, 32, 1, 1);
+            let p3 = &self.pipes.hc_fused[3];
+            dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, p3.pipeline);
+            dev.cmd_push_constants(cb, p3.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&pc_init));
+            dev.cmd_dispatch(cb, 8, 1, 1);
             GpuProfiler::insert_compute_barrier(dev, cb);
             on_mark(cb, "00_init");
 
@@ -1349,8 +1389,8 @@ impl Qwen4Engine {
             for (il, layer) in self.layers.iter().enumerate() {
                 // Optional PLE block (blk.1) — runs on already-combined res_hc!
                 if let Some(ple) = &layer.ple {
-                    self.dispatch_qmat(dev, cb, ple.key, s + self.scratch.ple_emb_off, s + self.scratch.ple_key_off);
-                    self.dispatch_qmat(dev, cb, ple.value, s + self.scratch.ple_emb_off, s + self.scratch.ple_val_off);
+                    self.dispatch_qmat(dev, cb, ple.key, h + self.scratch.ple_emb_off, s + self.scratch.ple_key_off);
+                    self.dispatch_qmat(dev, cb, ple.value, h + self.scratch.ple_emb_off, s + self.scratch.ple_val_off);
                     GpuProfiler::insert_compute_barrier(dev, cb);
 
                     let p0 = PleOpsPc {
@@ -1408,8 +1448,8 @@ impl Qwen4Engine {
                         GpuProfiler::insert_compute_barrier(dev, cb);
                         on_mark(cb, "03_dn_qkvz_ba");
 
-                        // 2. Single fused Conv1D + SiLU + L2-Norm(Q,K) + Alpha/Beta (64 Wave32 WGs)
-                        let conv_hist_bda = self.state.deltanet_conv.bda + (*deltanet_idx as u64) * (3 * 8192 * 4);
+                        // 2. Single fused Conv1D (packed uvec2 FP16) + SiLU + L2-Norm(Q,K) + Alpha/Beta
+                        let conv_hist_bda = self.state.deltanet_conv.bda + (*deltanet_idx as u64) * (8192 * 8);
                         let p_pre = DeltaNetPrePc {
                             qkvz_ba_bda: s + self.scratch.qkvz_ba_off,
                             conv_w_bda: *conv1d,
@@ -1427,7 +1467,7 @@ impl Qwen4Engine {
                         GpuProfiler::insert_compute_barrier(dev, cb);
                         on_mark(cb, "04_dn_pre_fused");
 
-                        // 3. Single fused State Step + LDS Gated RMSNorm * sigmoid(z) (32 WGs x 128 threads)
+                        // 3. Single fused State Step + LDS Gated RMSNorm * sigmoid(z) (32 WGs x 512 threads)
                         let st_bda = self.state.deltanet_states.bda + (*deltanet_idx as u64) * self.state.deltanet_layer_stride;
                         let p_step = DeltaNetStepFusedPc {
                             state_bda: st_bda,
@@ -1436,7 +1476,7 @@ impl Qwen4Engine {
                             z_bda: s + self.scratch.qkvz_ba_off + 8192 * 4,
                             ssm_norm_bda: *ssm_norm,
                             out_bda: s + self.scratch.gdn_norm_off,
-                            meta_bda: s + self.scratch.step_meta_off,
+                            meta_bda: h + self.scratch.step_meta_off,
                             mode: self.state.deltanet_mode,
                             layer_salt: (*deltanet_idx as u32).wrapping_mul(0x9E3779B9u32),
                             eps,
@@ -1468,7 +1508,7 @@ impl Qwen4Engine {
                         let kc_bda = self.state.qsa_k_cache.bda + (*qsa_idx as u64) * self.state.qsa_layer_stride;
                         let vc_bda = self.state.qsa_v_cache.bda + (*qsa_idx as u64) * self.state.qsa_layer_stride;
 
-                        // 2. Wave32 De-interleave + RMSNorm + IMRoPE + uvec4 KV write
+                        // 2. Specialized 32-thread Wave32 De-interleave + RMSNorm + IMRoPE + uvec4 KV write (0 idle waves!)
                         let pq0 = QsaOpsPc {
                             qkv_bda: s + self.scratch.qsa_qkv_off,
                             q_norm_bda: *q_norm,
@@ -1477,18 +1517,18 @@ impl Qwen4Engine {
                             gate_bda: s + self.scratch.qsa_gate_off,
                             k_cache_bda: kc_bda,
                             v_cache_bda: vc_bda,
-                            meta_bda: s + self.scratch.step_meta_off,
+                            meta_bda: h + self.scratch.step_meta_off,
                             mode: 0,
                             eps,
                             freq_base,
                             _pad: 0,
                         };
-                        dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipes.qsa_ops.pipeline);
-                        dev.cmd_push_constants(cb, self.pipes.qsa_ops.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&pq0));
+                        dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipes.qsa_ops_pre.pipeline);
+                        dev.cmd_push_constants(cb, self.pipes.qsa_ops_pre.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&pq0));
                         dev.cmd_dispatch(cb, 18, 1, 1);
                         GpuProfiler::insert_compute_barrier(dev, cb);
 
-                        // 3. Barrier-free Wave32 GQA Decode + sigmoid(gate)
+                        // 3. Specialized 256-thread 8-Wave32 Split-T FlashDecoding GQA + sigmoid(gate)
                         let pq1 = QsaOpsPc {
                             qkv_bda: s + self.scratch.qsa_qout_off,
                             q_norm_bda: kc_bda,
@@ -1497,13 +1537,14 @@ impl Qwen4Engine {
                             gate_bda: s + self.scratch.qsa_attn_off,
                             k_cache_bda: 0,
                             v_cache_bda: 0,
-                            meta_bda: s + self.scratch.step_meta_off,
+                            meta_bda: h + self.scratch.step_meta_off,
                             mode: 1,
                             eps,
                             freq_base,
                             _pad: 0,
                         };
-                        dev.cmd_push_constants(cb, self.pipes.qsa_ops.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&pq1));
+                        dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipes.qsa_ops_attn.pipeline);
+                        dev.cmd_push_constants(cb, self.pipes.qsa_ops_attn.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&pq1));
                         dev.cmd_dispatch(cb, 16, 1, 1);
                         GpuProfiler::insert_compute_barrier(dev, cb);
                         on_mark(cb, "08_qsa_attn_op");
@@ -1589,42 +1630,79 @@ impl Qwen4Engine {
                 self.record_hc_fused_mix(dev, cb, &self.output_hc, pending_combine);
                 on_mark(cb, "02_hc_mix");
 
-                // LM Head: logits[248320] = output.weight * cur[2048] (writes directly to HOST_CACHED UMA!)
-                self.dispatch_qmat(dev, cb, self.output_head, s + self.scratch.cur_off, self.scratch.logits_buf.bda);
-                GpuProfiler::insert_compute_barrier(dev, cb);
-                on_mark(cb, "13_lm_head");
+                if !write_full_logits {
+                    // Ultra-Fast Fused LM-Head + 16-Row Tile-Argmax -> 1-WG reduce (zero 1 MiB logits R+W & 1 fewer barrier!)
+                    let pipe = if self.output_head.is_q8 {
+                        &self.pipes.q8_gemv_argmax
+                    } else {
+                        &self.pipes.q4_gemv_argmax
+                    };
+                    let num_tiles = (self.output_head.n + 15) / 16;
+                    let pc = GemvPc {
+                        quants_bda: self.output_head.q_bda,
+                        scales_bda: self.output_head.s_bda,
+                        x_bda: s + self.scratch.cur_off,
+                        y_bda: s + self.scratch.am_val_off,
+                        expert_ids_bda: s + self.scratch.am_idx_off,
+                        n: self.output_head.n,
+                        k: self.output_head.k,
+                        stride_x_elems: 0,
+                        _pad: 0,
+                    };
+                    dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe.pipeline);
+                    dev.cmd_push_constants(cb, pipe.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&pc));
+                    dev.cmd_dispatch(cb, num_tiles, 1, 1);
+                    GpuProfiler::insert_compute_barrier(dev, cb);
+                    on_mark(cb, "13_lm_head");
 
-                // GPU-side 2-stage Greedy Argmax -> out_id[0]
-                let pa0 = ArgmaxPc {
-                    logits_bda: self.scratch.logits_buf.bda,
-                    partial_val_bda: s + self.scratch.am_val_off,
-                    partial_idx_bda: s + self.scratch.am_idx_off,
-                    out_id_bda: s + self.scratch.out_id_off,
-                    mode: 0,
-                    vocab_size: self.cfg.vocab_size as u32,
-                };
-                dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipes.argmax.pipeline);
-                dev.cmd_push_constants(cb, self.pipes.argmax.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&pa0));
-                dev.cmd_dispatch(cb, 256, 1, 1);
-                GpuProfiler::insert_compute_barrier(dev, cb);
+                    let pa = ArgmaxBatchPc {
+                        part_val_bda: s + self.scratch.am_val_off,
+                        part_idx_bda: s + self.scratch.am_idx_off,
+                        out_ids_bda: h + self.scratch.out_id_off,
+                        num_n_blocks: num_tiles,
+                        _pad: 0,
+                    };
+                    dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipes.argmax_batch.pipeline);
+                    dev.cmd_push_constants(cb, self.pipes.argmax_batch.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&pa));
+                    dev.cmd_dispatch(cb, 1, 1, 1);
+                    on_mark(cb, "14_argmax");
+                } else {
+                    // Full FP32 logits to HOST_CACHED UMA for temperature / top-k / top-p sampling
+                    self.dispatch_qmat(dev, cb, self.output_head, s + self.scratch.cur_off, self.scratch.logits_buf.bda);
+                    GpuProfiler::insert_compute_barrier(dev, cb);
+                    on_mark(cb, "13_lm_head");
 
-                let mut pa1 = pa0;
-                pa1.mode = 1;
-                dev.cmd_push_constants(cb, self.pipes.argmax.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&pa1));
-                dev.cmd_dispatch(cb, 1, 1, 1);
-                on_mark(cb, "14_argmax");
+                    let pa0 = ArgmaxPc {
+                        logits_bda: self.scratch.logits_buf.bda,
+                        partial_val_bda: s + self.scratch.am_val_off,
+                        partial_idx_bda: s + self.scratch.am_idx_off,
+                        out_id_bda: h + self.scratch.out_id_off,
+                        mode: 0,
+                        vocab_size: self.cfg.vocab_size as u32,
+                    };
+                    dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipes.argmax.pipeline);
+                    dev.cmd_push_constants(cb, self.pipes.argmax.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&pa0));
+                    dev.cmd_dispatch(cb, 256, 1, 1);
+                    GpuProfiler::insert_compute_barrier(dev, cb);
+
+                    let mut pa1 = pa0;
+                    pa1.mode = 1;
+                    dev.cmd_push_constants(cb, self.pipes.argmax.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&pa1));
+                    dev.cmd_dispatch(cb, 1, 1, 1);
+                    on_mark(cb, "14_argmax");
+                }
             }
         }
     }
 
-    fn record_static_cb(&self, dev: &ash::Device, cb: vk::CommandBuffer, compute_logits: bool) -> Result<()> {
+    fn record_static_cb(&self, dev: &ash::Device, cb: vk::CommandBuffer, compute_logits: bool, write_full_logits: bool) -> Result<()> {
         unsafe {
             let bi = vk::CommandBufferBeginInfo::default();
             dev.begin_command_buffer(cb, &bi)?;
             dev.cmd_reset_query_pool(cb, self.static_exec.query_pool, 0, 2);
             dev.cmd_write_timestamp(cb, vk::PipelineStageFlags::TOP_OF_PIPE, self.static_exec.query_pool, 0);
 
-            self.record_forward_graph(dev, cb, compute_logits, |_, _| {});
+            self.record_forward_graph(dev, cb, compute_logits, write_full_logits, |_, _| {});
 
             dev.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.static_exec.query_pool, 1);
             dev.end_command_buffer(cb)?;
@@ -1633,13 +1711,25 @@ impl Qwen4Engine {
     }
 
     /// Execute ONE full 40-layer forward pass + greedy argmax via pre-recorded static Command Buffer!
-    /// Returns `(next_token_id, gpu_elapsed_seconds, cpu_prep_seconds)`.
+    /// Uses ultra-fast Fused Tile-Argmax LM head (no 1 MiB logits R+W).
     pub fn step_single_cb(
+        &mut self,
+        ctx: &VkContext,
+        prof: &GpuProfiler,
+        tok: u32,
+        compute_logits: bool,
+    ) -> Result<(u32, f64, f64)> {
+        self.step_single_cb_with_logits(ctx, prof, tok, compute_logits, false)
+    }
+
+    /// Execute ONE full 40-layer forward pass, optionally materializing full FP32 `logits_buf` for temperature sampling.
+    pub fn step_single_cb_with_logits(
         &mut self,
         ctx: &VkContext,
         _prof: &GpuProfiler,
         tok: u32,
         compute_logits: bool,
+        need_full_logits: bool,
     ) -> Result<(u32, f64, f64)> {
         let pos = self.token_history.len();
         if pos >= self.max_ctx {
@@ -1651,10 +1741,12 @@ impl Qwen4Engine {
         self.token_history.push(tok);
 
         let dev = &ctx.device;
-        let cb = if compute_logits {
-            self.static_exec.cb_decode
-        } else {
+        let cb = if !compute_logits {
             self.static_exec.cb_prefill
+        } else if need_full_logits {
+            self.static_exec.cb_decode_logits
+        } else {
+            self.static_exec.cb_decode
         };
 
         let gpu_sec = unsafe {
@@ -1677,7 +1769,7 @@ impl Qwen4Engine {
         };
 
         let next_id = if compute_logits {
-            let bytes = self.scratch.buf.as_bytes();
+            let bytes = self.scratch.host_buf.as_bytes();
             let off = self.scratch.out_id_off as usize;
             u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
         } else {
@@ -1722,7 +1814,7 @@ impl Qwen4Engine {
             dev.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, qp, qi);
             qi += 1;
 
-            self.record_forward_graph(dev, cb, true, |cb, tag| {
+            self.record_forward_graph(dev, cb, true, false, |cb, tag| {
                 dev.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, qp, qi);
                 qi += 1;
                 tags.push(tag);
@@ -1779,19 +1871,24 @@ impl Qwen4Engine {
         self.state.qsa_k_cache.destroy(device);
         self.state.qsa_v_cache.destroy(device);
         self.scratch.logits_buf.destroy(device);
+        self.scratch.host_buf.destroy(device);
         self.scratch.buf.destroy(device);
         self.pipes.q4_gemv_128.destroy(device);
         self.pipes.q4_gemv_256.destroy(device);
+        self.pipes.q4_gemv_argmax.destroy(device);
         self.pipes.q8_gemv.destroy(device);
-        self.pipes.hc_fused.destroy(device);
+        self.pipes.q8_gemv_argmax.destroy(device);
+        for p in self.pipes.hc_fused { p.destroy(device); }
         self.pipes.ple_ops.destroy(device);
         self.pipes.deltanet_pre.destroy(device);
         self.pipes.deltanet_step.destroy(device);
-        self.pipes.qsa_ops.destroy(device);
+        self.pipes.qsa_ops_pre.destroy(device);
+        self.pipes.qsa_ops_attn.destroy(device);
         self.pipes.moe_router.destroy(device);
         self.pipes.moe_gate_up.destroy(device);
         self.pipes.moe_down.destroy(device);
         self.pipes.argmax.destroy(device);
+        self.pipes.argmax_batch.destroy(device);
         self.arena.destroy(device);
     }
 }

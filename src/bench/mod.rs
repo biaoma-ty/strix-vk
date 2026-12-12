@@ -2,6 +2,7 @@ pub mod deltanet;
 pub mod diag;
 pub mod gemv;
 pub mod moe_wmma;
+pub mod verify_kernels;
 
 /// Simple deterministic xorshift64* PRNG for reproducible test vectors.
 pub struct Rng(u64);

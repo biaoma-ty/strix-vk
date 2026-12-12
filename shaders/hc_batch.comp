@@ -6,11 +6,13 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
 // Path B Batched 4-Stream Hyper-Connections (gl_WorkGroupID.y = tok in 0..B-1):
-//   mode 0 (dispatch 4,  B, 1): Optional HC Combine (d_bda!=0) + Grouped RMSNorm -> xn_f16[B, 8192]
+//   - block_out is now FP16 (uvec2 = 4 FP16s) -> halves block_out VRAM & DRAM traffic across all 80 blocks!
+//   - res_hc stays FP32 (vec4) for zero-drift 80-step residual accumulation & bit-exact Path A/B parity!
+//   mode 0 (dispatch 4,  B, 1): Optional HC Combine (d_bda!=0, FP16 block_out) + Grouped RMSNorm -> xn_f16[B, 8192]
 //   mode 1 (dispatch 1,  B, 1): Scale *0.25 + silu([0..256)) -> lo_f16[B, 256] + inject_f32[B, 4] (if n>256)
-//   mode 2 (dispatch 1,  B, 1): 128-bit uvec4 gate_f16[B, 8192] + xn_f16[B, 8192] -> cur_f16[B, 2048]!
-//   mode 3 (dispatch 32, B, 1): Init res_hc[B, 8192] from emb_f32[B, 2048] + convert ple_emb_f32 -> ple_emb_f16
-//   mode 4 (dispatch 32, B, 1): Standalone HC Combine (used only once after blk.0 FFN before blk.1 PLE)
+//   mode 2 (dispatch 1,  B, 1): Fallback 128-bit uvec4 gate_f16[B, 8192] + xn_f16[B, 8192] -> cur_f16[B, 2048]
+//   mode 3 (dispatch 8,  B, 1): Vectorized 128-bit Init res_hc[B, 8192] from emb_f32[B, 2048] + ple_emb_f32 -> ple_emb_f16
+//   mode 4 (dispatch 8,  B, 1): Vectorized 128-bit Standalone HC Combine (FP16 block_out -> FP32 res_hc)
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer Vec4Buf  { vec4 data[]; };
@@ -23,7 +25,7 @@ layout(push_constant) uniform PushConstants {
     uint64_t a_bda; // m0: res_hc | m1: lo_inj_f32 | m2: gate_f16 | m3: emb_f32     | m4: res_hc
     uint64_t b_bda; // m0: w_norm | m1: lo_f16     | m2: xn_f16   | m3: res_hc      | m4: 0
     uint64_t c_bda; // m0: xn_f16 | m1: inj_f32    | m2: cur_f16  | m3: ple_emb_f32 | m4: 0
-    uint64_t d_bda; // m0: bout   | m1: 0          | m2: 0        | m3: ple_emb_f16 | m4: bout
+    uint64_t d_bda; // m0: bout16 | m1: 0          | m2: 0        | m3: ple_emb_f16 | m4: bout16
     uint64_t e_bda; // m0: inj    | m1: 0          | m2: 0        | m3: 0           | m4: inj
     uint mode;
     uint n;         // m1: 260 or 256
@@ -52,14 +54,16 @@ void main() {
 
         bool do_comb = (pc.d_bda != 0ul);
         vec4 w_inj = do_comb ? vec4(2.0 * sigmoid(F32Buf(pc.e_bda).data[tok * 4u + c])) : vec4(0.0);
-        Vec4Buf bout_v4 = Vec4Buf(pc.d_bda);
-        uint b_base_v4 = tok * 512u;
+        Uvec2Buf bout_u2 = Uvec2Buf(pc.d_bda);
+        uint b_base_u2 = tok * 512u;
 
         vec4 v0 = res_v4.data[base_v4 + tid];
         vec4 v1 = res_v4.data[base_v4 + tid + 256u];
         if (do_comb) {
-            v0 = fma(w_inj, bout_v4.data[b_base_v4 + tid], v0);
-            v1 = fma(w_inj, bout_v4.data[b_base_v4 + tid + 256u], v1);
+            uvec2 b0 = bout_u2.data[b_base_u2 + tid];
+            uvec2 b1 = bout_u2.data[b_base_u2 + tid + 256u];
+            v0 = fma(w_inj, vec4(unpackHalf2x16(b0.x), unpackHalf2x16(b0.y)), v0);
+            v1 = fma(w_inj, vec4(unpackHalf2x16(b1.x), unpackHalf2x16(b1.y)), v1);
             res_v4.data[base_v4 + tid]        = v0;
             res_v4.data[base_v4 + tid + 256u] = v1;
         }
@@ -89,10 +93,10 @@ void main() {
             F32Buf(pc.c_bda).data[tok * 4u + tid] = src.data[row_off + 256u + tid] * 0.25;
         }
     } else if (pc.mode == 2u) {
-        // Dispatch (1, B, 1) x 256 threads: 128-bit uvec4 (8 FP16s/thread -> 2048 dims in 1 WG/token!)
+        // Fallback dispatch (1, B, 1) x 256 threads: 128-bit uvec4
         Uvec4Buf gate_u4 = Uvec4Buf(pc.a_bda);
         Uvec4Buf xn_u4   = Uvec4Buf(pc.b_bda);
-        uint tbase_u4 = tok * 1024u; // 8192 FP16s = 1024 uvec4s (4 streams x 256 uvec4s)
+        uint tbase_u4 = tok * 1024u;
         vec4 m0 = vec4(0.0);
         vec4 m1 = vec4(0.0);
         for (uint c = 0u; c < 4u; c++) {
@@ -113,22 +117,26 @@ void main() {
             packHalf2x16(m1.xy), packHalf2x16(m1.zw)
         );
     } else if (pc.mode == 3u) {
-        // Dispatch (32, B, 1) x 256 threads -> 8192 elems per token
-        uint gid = gl_WorkGroupID.x * 256u + tid;
-        F32Buf emb = F32Buf(pc.a_bda);
-        F32Buf res = F32Buf(pc.b_bda);
-        res.data[tok * 8192u + gid] = emb.data[tok * 2048u + (gid & 2047u)];
-        if (gid < 2048u && pc.c_bda != 0ul) {
-            F16Buf(pc.d_bda).data[tok * 2048u + gid] = float16_t(F32Buf(pc.c_bda).data[tok * 2048u + gid]);
+        // Vectorized 128-bit Init: dispatch (8, B, 1) x 256 threads = 2048 vec4s (= 8192 floats) per token!
+        uint gid_v4 = gl_WorkGroupID.x * 256u + tid; // 0..2047
+        Vec4Buf emb_v4 = Vec4Buf(pc.a_bda);
+        Vec4Buf res_v4 = Vec4Buf(pc.b_bda);
+        res_v4.data[tok * 2048u + gid_v4] = emb_v4.data[tok * 512u + (gid_v4 & 511u)];
+        if (gid_v4 < 512u && pc.c_bda != 0ul) {
+            vec4 pv = Vec4Buf(pc.c_bda).data[tok * 512u + gid_v4];
+            Uvec2Buf(pc.d_bda).data[tok * 512u + gid_v4] = uvec2(packHalf2x16(pv.xy), packHalf2x16(pv.zw));
         }
     } else if (pc.mode == 4u) {
-        // Standalone HC Combine: dispatch (32, B, 1)
-        uint gid = gl_WorkGroupID.x * 256u + tid;
-        uint c = gid >> 11;
-        uint d = gid & 2047u;
-        float w_inj = 2.0 * sigmoid(F32Buf(pc.e_bda).data[tok * 4u + c]);
-        F32Buf res = F32Buf(pc.a_bda);
-        uint ridx = tok * 8192u + gid;
-        res.data[ridx] = fma(w_inj, F32Buf(pc.d_bda).data[tok * 2048u + d], res.data[ridx]);
+        // Vectorized 128-bit Standalone HC Combine (FP16 block_out -> FP32 res_hc): dispatch (8, B, 1)
+        uint gid_v4 = gl_WorkGroupID.x * 256u + tid; // 0..2047
+        uint c = gid_v4 >> 9;                       // 0..3
+        uint d_v4 = gid_v4 & 511u;                  // 0..511
+        vec4 w_inj = vec4(2.0 * sigmoid(F32Buf(pc.e_bda).data[tok * 4u + c]));
+        Vec4Buf  res_v4  = Vec4Buf(pc.a_bda);
+        Uvec2Buf bout_u2 = Uvec2Buf(pc.d_bda);
+        uvec2 br = bout_u2.data[tok * 512u + d_v4];
+        vec4 bv = vec4(unpackHalf2x16(br.x), unpackHalf2x16(br.y));
+        uint ridx = tok * 2048u + gid_v4;
+        res_v4.data[ridx] = fma(w_inj, bv, res_v4.data[ridx]);
     }
 }

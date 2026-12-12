@@ -1,6 +1,7 @@
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 
+use crate::model::path_b::deltanet_layer_stride;
 use crate::vk::{ComputePipeline, GpuProfiler, UmaAllocator, VkContext};
 
 use super::{median, Rng};
@@ -11,7 +12,6 @@ const DELTANET_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/spv/deltan
 const V_HEADS: usize = 32;
 const QK_HEADS: usize = 16;
 const HEAD_DIM: usize = 128;
-const STATE_ELEMS_PER_LAYER: usize = V_HEADS * HEAD_DIM * HEAD_DIM; // 524,288 elems
 const DELTANET_LAYERS: usize = 30;
 
 #[repr(C)]
@@ -47,7 +47,7 @@ fn cosine_and_rel_l2(a: &[f32], b: &[f32]) -> (f64, f64, f64) {
 pub fn run(ctx: &VkContext, alloc: &UmaAllocator, prof: &GpuProfiler) -> Result<()> {
     println!("\n======================================================================");
     println!("  Phase 1 Kernel 3: Gated DeltaNet (32V/16QK/d=128, 30 Layers)");
-    println!("  FP32 vs FP16-RTN vs BF16-RTN vs BF16-StochasticRounding (SR)");
+    println!("  FP32 vs FP16-RTN vs BF16-RTN vs BF16-SR vs INT8-SR (1.94x smaller!)");
     println!("======================================================================");
 
     let pipe = ComputePipeline::from_spv_bytes(
@@ -73,10 +73,10 @@ pub fn run(ctx: &VkContext, alloc: &UmaAllocator, prof: &GpuProfiler) -> Result<
         let v_stride = V_HEADS * HEAD_DIM;
         let g_stride = V_HEADS * 2;
 
-        let mut q_all = alloc.alloc_zero_copy(ctx, (total_steps * q_stride * 4) as u64)?;
-        let mut k_all = alloc.alloc_zero_copy(ctx, (total_steps * q_stride * 4) as u64)?;
-        let mut v_all = alloc.alloc_zero_copy(ctx, (total_steps * v_stride * 4) as u64)?;
-        let mut g_all = alloc.alloc_zero_copy(ctx, (total_steps * g_stride * 4) as u64)?;
+        let mut q_all = alloc.alloc_host_cached(ctx, (total_steps * q_stride * 4) as u64)?;
+        let mut k_all = alloc.alloc_host_cached(ctx, (total_steps * q_stride * 4) as u64)?;
+        let mut v_all = alloc.alloc_host_cached(ctx, (total_steps * v_stride * 4) as u64)?;
+        let mut g_all = alloc.alloc_host_cached(ctx, (total_steps * g_stride * 4) as u64)?;
 
         let q_sl = q_all.as_slice_mut::<f32>();
         let k_sl = k_all.as_slice_mut::<f32>();
@@ -115,35 +115,38 @@ pub fn run(ctx: &VkContext, alloc: &UmaAllocator, prof: &GpuProfiler) -> Result<
             }
         }
 
-        // Allocate 4 zero-initialized states (FP32, FP16, BF16-RTN, BF16-SR) + 4 output buffers
-        let mut s_f32 = alloc.alloc_zero_copy(ctx, (STATE_ELEMS_PER_LAYER * 4) as u64)?;
-        let mut s_f16 = alloc.alloc_zero_copy(ctx, (STATE_ELEMS_PER_LAYER * 2) as u64)?;
-        let mut s_bf16_rtn = alloc.alloc_zero_copy(ctx, (STATE_ELEMS_PER_LAYER * 2) as u64)?;
-        let mut s_bf16_sr = alloc.alloc_zero_copy(ctx, (STATE_ELEMS_PER_LAYER * 2) as u64)?;
+        // Allocate 5 zero-initialized states (FP32, FP16, BF16-RTN, BF16-SR, INT8-SR) + 5 cached output buffers
+        let mut s_f32 = alloc.alloc_zero_copy(ctx, deltanet_layer_stride(0) as u64)?;
+        let mut s_f16 = alloc.alloc_zero_copy(ctx, deltanet_layer_stride(1) as u64)?;
+        let mut s_bf16_rtn = alloc.alloc_zero_copy(ctx, deltanet_layer_stride(2) as u64)?;
+        let mut s_bf16_sr = alloc.alloc_zero_copy(ctx, deltanet_layer_stride(3) as u64)?;
+        let mut s_int8_sr = alloc.alloc_zero_copy(ctx, deltanet_layer_stride(4) as u64)?;
         s_f32.as_bytes_mut().fill(0);
         s_f16.as_bytes_mut().fill(0);
         s_bf16_rtn.as_bytes_mut().fill(0);
         s_bf16_sr.as_bytes_mut().fill(0);
+        s_int8_sr.as_bytes_mut().fill(0);
 
-        let o_f32 = alloc.alloc_zero_copy(ctx, (v_stride * 4) as u64)?;
-        let o_f16 = alloc.alloc_zero_copy(ctx, (v_stride * 4) as u64)?;
-        let o_bf16_rtn = alloc.alloc_zero_copy(ctx, (v_stride * 4) as u64)?;
-        let o_bf16_sr = alloc.alloc_zero_copy(ctx, (v_stride * 4) as u64)?;
+        let o_f32 = alloc.alloc_host_cached(ctx, (v_stride * 4) as u64)?;
+        let o_f16 = alloc.alloc_host_cached(ctx, (v_stride * 4) as u64)?;
+        let o_bf16_rtn = alloc.alloc_host_cached(ctx, (v_stride * 4) as u64)?;
+        let o_bf16_sr = alloc.alloc_host_cached(ctx, (v_stride * 4) as u64)?;
+        let o_int8_sr = alloc.alloc_host_cached(ctx, (v_stride * 4) as u64)?;
 
         println!(
-            "  {:>5} | {:>19} | {:>19} | {:>19}",
-            "Step", "FP16-RTN (Cos/Rel)", "BF16-RTN (Cos/Rel)", "BF16-SR (Cos/Rel)"
+            "  {:>5} | {:>19} | {:>19} | {:>19} | {:>19}",
+            "Step", "FP16-RTN (Cos/Rel)", "BF16-RTN (Cos/Rel)", "BF16-SR (Cos/Rel)", "INT8-SR (Cos/Rel)"
         );
-        println!("  {}", "-".repeat(72));
+        println!("  {}", "-".repeat(94));
 
         let mut prev_cp = 0usize;
         for &cp in &checkpoints {
-            // Run steps [prev_cp .. cp) in ONE single Command Buffer for each mode
             let modes = [
                 (0u32, s_f32.bda, o_f32.bda),
                 (1u32, s_f16.bda, o_f16.bda),
                 (2u32, s_bf16_rtn.bda, o_bf16_rtn.bda),
                 (3u32, s_bf16_sr.bda, o_bf16_sr.bda),
+                (4u32, s_int8_sr.bda, o_int8_sr.bda),
             ];
             for &(mode, sbda, obda) in &modes {
                 prof.record_and_run_timed(ctx, |dev, cb| unsafe {
@@ -177,15 +180,18 @@ pub fn run(ctx: &VkContext, alloc: &UmaAllocator, prof: &GpuProfiler) -> Result<
             let (c16, r16, _) = cosine_and_rel_l2(ref_o, &o_f16.as_slice::<f32>()[..v_stride]);
             let (cb, rb, _) = cosine_and_rel_l2(ref_o, &o_bf16_rtn.as_slice::<f32>()[..v_stride]);
             let (csr, rsr, _) = cosine_and_rel_l2(ref_o, &o_bf16_sr.as_slice::<f32>()[..v_stride]);
+            let (ci8, ri8, _) = cosine_and_rel_l2(ref_o, &o_int8_sr.as_slice::<f32>()[..v_stride]);
             println!(
-                "  {:>5} | {:>8.5} / {:>7.2}% | {:>8.5} / {:>7.2}% | {:>8.5} / {:>7.2}%",
+                "  {:>5} | {:>8.5} / {:>7.2}% | {:>8.5} / {:>7.2}% | {:>8.5} / {:>7.2}% | {:>8.5} / {:>7.2}%",
                 cp,
                 c16,
                 r16 * 100.0,
                 cb,
                 rb * 100.0,
                 csr,
-                rsr * 100.0
+                rsr * 100.0,
+                ci8,
+                ri8 * 100.0
             );
         }
 
@@ -197,10 +203,12 @@ pub fn run(ctx: &VkContext, alloc: &UmaAllocator, prof: &GpuProfiler) -> Result<
         s_f16.destroy(&ctx.device);
         s_bf16_rtn.destroy(&ctx.device);
         s_bf16_sr.destroy(&ctx.device);
+        s_int8_sr.destroy(&ctx.device);
         o_f32.destroy(&ctx.device);
         o_f16.destroy(&ctx.device);
         o_bf16_rtn.destroy(&ctx.device);
         o_bf16_sr.destroy(&ctx.device);
+        o_int8_sr.destroy(&ctx.device);
     }
 
     // -------------------------------------------------------------------------
@@ -215,34 +223,46 @@ pub fn run(ctx: &VkContext, alloc: &UmaAllocator, prof: &GpuProfiler) -> Result<
         println!("  {}", "-".repeat(74));
 
         let max_b = 512usize;
-        let q_buf = alloc.alloc_zero_copy(ctx, (max_b * QK_HEADS * HEAD_DIM * 4) as u64)?;
-        let k_buf = alloc.alloc_zero_copy(ctx, (max_b * QK_HEADS * HEAD_DIM * 4) as u64)?;
-        let v_buf = alloc.alloc_zero_copy(ctx, (max_b * V_HEADS * HEAD_DIM * 4) as u64)?;
-        let mut g_buf = alloc.alloc_zero_copy(ctx, (max_b * V_HEADS * 2 * 4) as u64)?;
-        let o_buf = alloc.alloc_zero_copy(ctx, (max_b * V_HEADS * HEAD_DIM * 4) as u64)?;
+        let q_buf = alloc.alloc_host_cached(ctx, (max_b * QK_HEADS * HEAD_DIM * 4) as u64)?;
+        let k_buf = alloc.alloc_host_cached(ctx, (max_b * QK_HEADS * HEAD_DIM * 4) as u64)?;
+        let v_buf = alloc.alloc_host_cached(ctx, (max_b * V_HEADS * HEAD_DIM * 4) as u64)?;
+        let mut g_buf = alloc.alloc_host_cached(ctx, (max_b * V_HEADS * 2 * 4) as u64)?;
+        let o_buf = alloc.alloc_host_cached(ctx, (max_b * V_HEADS * HEAD_DIM * 4) as u64)?;
         for chunk in g_buf.as_slice_mut::<f32>().chunks_exact_mut(2) {
             chunk[0] = 0.98;
             chunk[1] = 0.1;
         }
 
-        for &(mode, name, elem_bytes) in &[
-            (0u32, "FP32", 4usize),
-            (1u32, "FP16-RTN", 2usize),
-            (3u32, "BF16-SR", 2usize),
+        for &(mode, name) in &[
+            (0u32, "FP32"),
+            (1u32, "FP16-RTN"),
+            (3u32, "BF16-SR"),
+            (4u32, "INT8-SR"),
         ] {
+            let slot_bytes = deltanet_layer_stride(mode);
             for &batch in &[1usize, 128, 256, 512] {
-                let layer_bytes = batch * STATE_ELEMS_PER_LAYER * elem_bytes;
-                // For B=1 (1-2 MiB/layer), run across 30 distinct layers (30-60 MiB) in 1 CB to bust MALL cache!
+                let layer_bytes = batch * slot_bytes;
                 let sim_layers = if batch == 1 { DELTANET_LAYERS } else { 1 };
                 let alloc_bytes = (sim_layers * layer_bytes) as u64;
                 if alloc_bytes > alloc.max_single_alloc() {
                     println!(
-                        "  {:>6} | {:>9} | (exceeds 2 GiB single-buf limit -> needs chunked BDA pool)",
+                        "  {:>6} | {:>9} | (exceeds single-buf limit)",
                         batch, name
                     );
                     continue;
                 }
-                let mut s_buf = alloc.alloc_zero_copy(ctx, alloc_bytes)?;
+                let mut s_buf = match alloc.alloc_zero_copy(ctx, alloc_bytes) {
+                    Ok(b) => b,
+                    Err(_) => {
+                        println!(
+                            "  {:>6} | {:>9} | (skipped: {:.1} MiB > device BAR heap)",
+                            batch,
+                            name,
+                            alloc_bytes as f64 / (1024.0 * 1024.0)
+                        );
+                        continue;
+                    }
+                };
                 for chunk in s_buf.as_bytes_mut().chunks_mut(4096) {
                     chunk[0] = 0x3C;
                 }
@@ -281,12 +301,10 @@ pub fn run(ctx: &VkContext, alloc: &UmaAllocator, prof: &GpuProfiler) -> Result<
                 let med_s = median(&mut times);
                 let per_layer_s = med_s / (sim_layers as f64);
                 let total_30l_s = per_layer_s * (DELTANET_LAYERS as f64);
-                // Read + Write = 2x state bytes
                 let rw_bytes = (sim_layers * layer_bytes * 2) as f64;
                 let bw_gbs = (rw_bytes / 1e9) / med_s;
-                let state_30l_gib =
-                    (batch * DELTANET_LAYERS * STATE_ELEMS_PER_LAYER * elem_bytes) as f64
-                        / (1024.0 * 1024.0 * 1024.0);
+                let state_30l_gib = (batch * DELTANET_LAYERS * slot_bytes) as f64
+                    / (1024.0 * 1024.0 * 1024.0);
 
                 println!(
                     "  {:>6} | {:>9} | {:>10.3} | {:>10.2} | {:>12.1} | {:>11.2}",

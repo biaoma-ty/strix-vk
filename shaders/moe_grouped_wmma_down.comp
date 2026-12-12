@@ -6,8 +6,12 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 
-// Path B 256+1 Expert Grouped Down FP16 WMMA -> FP16 Output (halves moe_out DRAM bandwidth!)
-layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+// Path B Ultra-Fast 256-Thread Split-K=2 Grouped Down FP16 WMMA -> Coalesced FP16x2 Output!
+//   - Subgroups 0..3 process K-subtile 0, Subgroups 4..7 process K-subtile 1 IN PARALLEL!
+//   - 100% of all 8 Wave32s active even when token_count <= 16!
+//   - Only 1 uint32 (8 nibbles)/thread zero-cvt FP16x2 dequant + VGPR prefetch of kt+1!
+//   - Total LDS = 2.5 + 5.0 + 8.0 = 15.5 KiB (4 WGs/CU on RDNA 3.5!)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 struct MGroupDesc {
     uint expert_id;
@@ -16,10 +20,10 @@ struct MGroupDesc {
     uint _pad;
 };
 
-layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer QuantsU2Buf { uvec2 data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  readonly buffer QuantsU1Buf { uint data[]; };
 layout(buffer_reference, std430, buffer_reference_align = 2)  readonly buffer ScalesBuf   { float16_t data[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer F16Vec8Buf  { uvec4 data[]; };
-layout(buffer_reference, std430, buffer_reference_align = 2)  writeonly buffer F16Buf     { float16_t data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  writeonly buffer U32OutBuf  { uint data[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer GroupBuf    { MGroupDesc data[]; };
 
 layout(push_constant) uniform PushConstants {
@@ -28,29 +32,33 @@ layout(push_constant) uniform PushConstants {
     uint64_t down_sh_q_bda;
     uint64_t down_sh_s_bda;
     uint64_t mid_f16_bda;
-    uint64_t out_f16_bda;   // [B*9, 2048] FP16 (2x less DRAM write + combine read!)
+    uint64_t out_f16_bda;   // [B*9, 2048] FP16
     uint64_t m_groups_bda;
     uint n;
     uint k;
 } pc;
 
-shared uvec4 smem_A[32 * 5];
-shared uvec4 smem_B[64 * 5];
-shared float smem_C[16 * 64];
+const f16vec2 C_NIB_BIAS = f16vec2(-1032.0hf);
 
-uvec4 unpack_8_nibbles_to_f16x8(uint w, float sc) {
-    vec2 sc2 = vec2(sc);
-    vec2 b2  = vec2(-8.0 * sc);
-    uint p0 = packHalf2x16(fma(vec2(float((w)       & 0xFu), float((w >> 4)  & 0xFu)), sc2, b2));
-    uint p1 = packHalf2x16(fma(vec2(float((w >> 8)  & 0xFu), float((w >> 12) & 0xFu)), sc2, b2));
-    uint p2 = packHalf2x16(fma(vec2(float((w >> 16) & 0xFu), float((w >> 20) & 0xFu)), sc2, b2));
-    uint p3 = packHalf2x16(fma(vec2(float((w >> 24) & 0xFu), float((w >> 28) & 0xFu)), sc2, b2));
-    return uvec4(p0, p1, p2, p3);
+shared uvec4 smem_A[32 * 5];   // 2.5 KiB
+shared uvec4 smem_B[64 * 5];   // 5.0 KiB
+shared float smem_C0[16 * 64]; // 4.0 KiB (sg_k == 0)
+shared float smem_C1[16 * 64]; // 4.0 KiB (sg_k == 1) -> Total = 15.5 KiB!
+
+uvec4 unpack_8_nibbles_to_f16x8(uint w, float16_t sc) {
+    f16vec2 s2 = f16vec2(sc);
+    f16vec2 p0 = (unpackFloat2x16((w          & 0x000F000Fu) | 0x64006400u) + C_NIB_BIAS) * s2;
+    f16vec2 p1 = (unpackFloat2x16(((w >> 4u)  & 0x000F000Fu) | 0x64006400u) + C_NIB_BIAS) * s2;
+    f16vec2 p2 = (unpackFloat2x16(((w >> 8u)  & 0x000F000Fu) | 0x64006400u) + C_NIB_BIAS) * s2;
+    f16vec2 p3 = (unpackFloat2x16(((w >> 12u) & 0x000F000Fu) | 0x64006400u) + C_NIB_BIAS) * s2;
+    return uvec4(packFloat2x16(p0), packFloat2x16(p1), packFloat2x16(p2), packFloat2x16(p3));
 }
 
 void main() {
-    uint tid = gl_LocalInvocationID.x;
-    uint sg  = gl_SubgroupID;
+    uint tid  = gl_LocalInvocationID.x; // 0..255
+    uint sg   = gl_SubgroupID;          // 0..7
+    uint sg_k = sg >> 2;                // 0 (k=0..15) or 1 (k=16..31)
+    uint sg_n = sg & 3u;                // 0..3
 
     MGroupDesc desc = GroupBuf(pc.m_groups_bda).data[gl_WorkGroupID.x];
     uint n_block = gl_WorkGroupID.y;
@@ -61,16 +69,18 @@ void main() {
     uint num_k_tiles = pc.k >> 5;
     uint k_u4_stride = pc.k >> 3;
 
-    QuantsU2Buf quants = QuantsU2Buf(is_shared ? pc.down_sh_q_bda : pc.down_exps_q_bda);
+    QuantsU1Buf quants = QuantsU1Buf(is_shared ? pc.down_sh_q_bda : pc.down_exps_q_bda);
     ScalesBuf   scales = ScalesBuf(is_shared   ? pc.down_sh_s_bda : pc.down_exps_s_bda);
     F16Vec8Buf  xbuf   = F16Vec8Buf(pc.mid_f16_bda);
 
-    uint a_row = tid >> 2;
-    uint a_col = tid & 3u;
+    bool a_load  = (tid < 128u);
+    uint a_row   = tid >> 2;
+    uint a_col   = tid & 3u;
+    bool a_valid = a_load && (a_row < desc.token_count);
     uint x_row_u4 = (desc.token_start + a_row) * k_u4_stride;
 
-    uint b_row    = tid >> 1;
-    uint b_half   = tid & 1u;
+    uint b_row    = tid >> 2; // 0..63
+    uint b_word   = tid & 3u; // 0..3
     uint b_n_tile = n_block * 4u + (b_row >> 4);
     uint b_r_in_t = b_row & 15u;
     uint eid      = is_shared ? 0u : desc.expert_id;
@@ -81,63 +91,83 @@ void main() {
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc1 =
         coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
 
-    uint b_sg_row = sg * 16u;
-    uint sb_off   = b_row * 5u + b_half * 2u;
+    uint b_sg_row = sg_n * 16u;
+    uint k_sub    = sg_k * 2u; // 0u or 2u
+
+    // Prologue: prefetch kt = 0
+    uvec4 a_next = a_valid ? xbuf.data[x_row_u4 + a_col] : uvec4(0u);
+    uint ridx0   = w_base_t * 16u + b_r_in_t;
+    uint qw_next = quants.data[ridx0 * 4u + b_word];
+    float16_t sc_next = scales.data[ridx0];
 
     for (uint kt = 0u; kt < num_k_tiles; kt++) {
-        smem_A[a_row * 5u + a_col] = (a_row < desc.token_count)
-            ? xbuf.data[x_row_u4 + kt * 4u + a_col]
-            : uvec4(0u);
-
-        uint row_idx = (w_base_t + kt) * 16u + b_r_in_t;
-        uvec2 q2 = quants.data[row_idx * 2u + b_half];
-        float sc = float(scales.data[row_idx]);
-        smem_B[sb_off + 0u] = unpack_8_nibbles_to_f16x8(q2.x, sc);
-        smem_B[sb_off + 1u] = unpack_8_nibbles_to_f16x8(q2.y, sc);
-
+        if (a_load) {
+            smem_A[a_row * 5u + a_col] = a_next;
+        }
+        smem_B[b_row * 5u + b_word] = unpack_8_nibbles_to_f16x8(qw_next, sc_next);
         barrier();
+
+        uint kt1 = kt + 1u;
+        if (kt1 < num_k_tiles) {
+            if (a_valid) {
+                a_next = xbuf.data[x_row_u4 + kt1 * 4u + a_col];
+            }
+            uint ridx = (w_base_t + kt1) * 16u + b_r_in_t;
+            qw_next = quants.data[ridx * 4u + b_word];
+            sc_next = scales.data[ridx];
+        }
 
         coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA0;
         coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB;
 
-        coopMatLoad(matB,  smem_B, b_sg_row * 5u + 0u, 5u, gl_CooperativeMatrixLayoutColumnMajor);
-        coopMatLoad(matA0, smem_A, 0u,                 5u, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(matB,  smem_B, b_sg_row * 5u + k_sub, 5u, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(matA0, smem_A, k_sub,                 5u, gl_CooperativeMatrixLayoutRowMajor);
         acc0 = coopMatMulAdd(matA0, matB, acc0);
         if (has_second_m) {
             coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA1;
-            coopMatLoad(matA1, smem_A, 16u * 5u + 0u,  5u, gl_CooperativeMatrixLayoutRowMajor);
-            acc1 = coopMatMulAdd(matA1, matB, acc1);
-        }
-
-        coopMatLoad(matB,  smem_B, b_sg_row * 5u + 2u, 5u, gl_CooperativeMatrixLayoutColumnMajor);
-        coopMatLoad(matA0, smem_A, 2u,                 5u, gl_CooperativeMatrixLayoutRowMajor);
-        acc0 = coopMatMulAdd(matA0, matB, acc0);
-        if (has_second_m) {
-            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA1;
-            coopMatLoad(matA1, smem_A, 16u * 5u + 2u,  5u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(matA1, smem_A, 16u * 5u + k_sub,  5u, gl_CooperativeMatrixLayoutRowMajor);
             acc1 = coopMatMulAdd(matA1, matB, acc1);
         }
 
         barrier();
     }
 
-    F16Buf ybuf = F16Buf(pc.out_f16_bda);
-    uint n_base = n_block * 64u;
-
+    U32OutBuf y2 = U32OutBuf(pc.out_f16_bda);
+    uint n_u2   = pc.n >> 1;
+    uint nb_u2  = (n_block * 64u) >> 1;
     uint m0_cnt = min(desc.token_count, 16u);
-    coopMatStore(acc0, smem_C, sg * 16u, 64u, gl_CooperativeMatrixLayoutRowMajor);
+
+    if (sg_k == 0u) {
+        coopMatStore(acc0, smem_C0, sg_n * 16u, 64u, gl_CooperativeMatrixLayoutRowMajor);
+    } else {
+        coopMatStore(acc0, smem_C1, sg_n * 16u, 64u, gl_CooperativeMatrixLayoutRowMajor);
+    }
     barrier();
-    for (uint i = tid; i < m0_cnt * 64u; i += 128u) {
-        ybuf.data[(desc.token_start + (i >> 6)) * pc.n + n_base + (i & 63u)] = float16_t(smem_C[i]);
+    for (uint i = tid; i < m0_cnt * 32u; i += 256u) {
+        uint r = i >> 5;
+        uint c2 = i & 31u;
+        uint base = r * 64u + c2 * 2u;
+        float v0 = smem_C0[base + 0u] + smem_C1[base + 0u];
+        float v1 = smem_C0[base + 1u] + smem_C1[base + 1u];
+        y2.data[(desc.token_start + r) * n_u2 + nb_u2 + c2] = packHalf2x16(vec2(v0, v1));
     }
 
     if (has_second_m) {
         barrier();
         uint m1_cnt = desc.token_count - 16u;
-        coopMatStore(acc1, smem_C, sg * 16u, 64u, gl_CooperativeMatrixLayoutRowMajor);
+        if (sg_k == 0u) {
+            coopMatStore(acc1, smem_C0, sg_n * 16u, 64u, gl_CooperativeMatrixLayoutRowMajor);
+        } else {
+            coopMatStore(acc1, smem_C1, sg_n * 16u, 64u, gl_CooperativeMatrixLayoutRowMajor);
+        }
         barrier();
-        for (uint i = tid; i < m1_cnt * 64u; i += 128u) {
-            ybuf.data[(desc.token_start + 16u + (i >> 6)) * pc.n + n_base + (i & 63u)] = float16_t(smem_C[i]);
+        for (uint i = tid; i < m1_cnt * 32u; i += 256u) {
+            uint r = i >> 5;
+            uint c2 = i & 31u;
+            uint base = r * 64u + c2 * 2u;
+            float v0 = smem_C0[base + 0u] + smem_C1[base + 0u];
+            float v1 = smem_C0[base + 1u] + smem_C1[base + 1u];
+            y2.data[(desc.token_start + 16u + r) * n_u2 + nb_u2 + c2] = packHalf2x16(vec2(v0, v1));
         }
     }
 }

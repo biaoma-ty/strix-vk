@@ -7,15 +7,15 @@
 #extension GL_KHR_shader_subgroup_shuffle : require
 
 // Ultra-Fused 256-Thread 8-Way Inter-WG Split-K 4-Stream Hyper-Connections!
-//   mode 0 (dispatch 4,1,1, 256 threads): Vec4 zero-reread Optional HC Combine + Grouped 4-stream RMSNorm -> xn[8192]
-//   mode 1 (dispatch (n+15)/16, 8, 1 = 136 WGs x 8 Wave32s = 1,088 Wave32s — balanced across all 20 WGPs!):
-//          Straight-line 2-burst unrolled Split-K Q4_T16x32 GEMV -> partials[out_row * 8 + k_split] (8.32 KiB)
-//   mode 2 (dispatch 128,1,1, 256 threads = 1,024 Wave32s):
-//          Every thread reduces 2 vec4s (8 partials) -> smem_lo[tid], WG0 writes inject[0..3] at partials[260*8..],
-//          then straight-line 2-burst unrolled hc_up [256 -> 8192] + sigmoid + 0.25*mean -> cur[2048]!
-//   mode 3 (dispatch 32,1,1): Init res_hc[4, 2048] from token_embd[2048].
-//   mode 4 (dispatch 32,1,1): Standalone HC Combine (used only once after blk.0 FFN before blk.1 PLE).
+//   - Specialized by MODE_SPEC (constant_id = 0) so modes 0/1/3/4 strip smem_lo[256] and dead branches!
+//   - Zero-cvt pair-interleaved Q4 FP16x2 magic-exponent unpack (0x64006400) + Nontemporal weights!
+//   mode 0 (dispatch 4,1,1): Vec4 Optional HC Combine + Grouped 4-stream RMSNorm -> xn[8192]
+//   mode 1 (dispatch (n+15)/16, 8, 1): 8-way Split-K Q4_T16x32 GEMV -> partials[out_row*8 + k_split]
+//   mode 2 (dispatch 128,1,1): Reduce 8 partials + unrolled hc_up + sigmoid + 0.25*mean -> cur[2048]
+//   mode 3 (dispatch 8,1,1): Vectorized 128-bit Init res_hc[4, 2048] from token_embd[2048]
+//   mode 4 (dispatch 8,1,1): Vectorized 128-bit Standalone HC Combine
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 0) const uint MODE_SPEC = 0u;
 
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer QuantsBuf { uvec4 data[]; };
 layout(buffer_reference, std430, buffer_reference_align = 2)  readonly buffer ScalesBuf { float16_t data[]; };
@@ -38,23 +38,17 @@ shared float smem_red[8];
 shared float smem_k[8][16];
 shared float smem_lo[256];
 
+const f16vec2 C_NIB_BIAS = f16vec2(-1032.0hf);
+
 float sigmoid(float x) { return 1.0 / (1.0 + exp(-x)); }
 float silu(float x) { return x / (1.0 + exp(-x)); }
 
 float dot_u32_nibbles(uint word, vec4 x0, vec4 x1) {
-    vec4 w0 = vec4(
-        float(int((word)       & 0xFu) - 8),
-        float(int((word >> 4)  & 0xFu) - 8),
-        float(int((word >> 8)  & 0xFu) - 8),
-        float(int((word >> 12) & 0xFu) - 8)
-    );
-    vec4 w1 = vec4(
-        float(int((word >> 16) & 0xFu) - 8),
-        float(int((word >> 20) & 0xFu) - 8),
-        float(int((word >> 24) & 0xFu) - 8),
-        float(int((word >> 28) & 0xFu) - 8)
-    );
-    return dot(w0, x0) + dot(w1, x1);
+    f16vec2 p0 = unpackFloat2x16((word          & 0x000F000Fu) | 0x64006400u) + C_NIB_BIAS;
+    f16vec2 p1 = unpackFloat2x16(((word >> 4u)  & 0x000F000Fu) | 0x64006400u) + C_NIB_BIAS;
+    f16vec2 p2 = unpackFloat2x16(((word >> 8u)  & 0x000F000Fu) | 0x64006400u) + C_NIB_BIAS;
+    f16vec2 p3 = unpackFloat2x16(((word >> 12u) & 0x000F000Fu) | 0x64006400u) + C_NIB_BIAS;
+    return dot(vec4(p0, p1), x0) + dot(vec4(p2, p3), x1);
 }
 
 void main() {
@@ -62,7 +56,7 @@ void main() {
     uint sg  = gl_SubgroupID;             // 0..7
     uint lane = gl_SubgroupInvocationID;  // 0..31
 
-    if (pc.mode == 0u) {
+    if (MODE_SPEC == 0u) {
         uint c = gl_WorkGroupID.x;
         uint base_v4 = c * 512u;
         Vec4Buf res_v4 = Vec4Buf(pc.a_bda);
@@ -94,9 +88,7 @@ void main() {
         vec4 inv_rms = vec4(smem_red[0]);
         xn_v4.data[base_v4 + tid]        = v0 * inv_rms * wn_v4.data[base_v4 + tid];
         xn_v4.data[base_v4 + tid + 256u] = v1 * inv_rms * wn_v4.data[base_v4 + tid + 256u];
-    } else if (pc.mode == 1u) {
-        // 8-Way Inter-WG x 8-Wave32 Split-K: 136 WGs x 8 Wave32s = 1,088 Wave32s across all 20 WGPs!
-        // For K=8192 (256 K-tiles), each split covers 32 K-tiles = EXACTLY 2 K-tiles per lane (issued in parallel)!
+    } else if (MODE_SPEC == 1u) {
         uint n_tile = gl_WorkGroupID.x;
         uint k_split = gl_WorkGroupID.y; // 0..7
         uint num_k_tiles = pc.k >> 5;    // 256
@@ -112,7 +104,6 @@ void main() {
         uint qi0 = (base_tile + kt0) * 16u + row_in_tile;
         uint qi1 = (base_tile + kt1) * 16u + row_in_tile;
 
-        // Issue BOTH 512-byte Wave32 DRAM bursts back-to-back!
         uvec4 q0 = quants.data[qi0];
         uvec4 q1 = quants.data[qi1];
         float sc0 = float(scales.data[qi0]);
@@ -144,8 +135,7 @@ void main() {
                 F32Buf(pc.d_bda).data[out_row * 8u + k_split] = val;
             }
         }
-    } else if (pc.mode == 2u) {
-        // 1,024-Wave32 Fused 8-partial reduction + straight-line 2-burst unrolled hc_up [256 -> 8192]!
+    } else if (MODE_SPEC == 2u) {
         Vec4Buf part_v4 = Vec4Buf(pc.c_bda);
         vec4 p4 = part_v4.data[tid * 2u + 0u] + part_v4.data[tid * 2u + 1u];
         smem_lo[tid] = silu((p4.x + p4.y + p4.z + p4.w) * 0.25);
@@ -173,7 +163,6 @@ void main() {
         uint kt0 = sg_k * 2u + half_k;
         uint kt1 = kt0 + 4u;
 
-        // Issue BOTH DRAM bursts simultaneously before computing dots!
         uint qi0 = (base_tile + kt0) * 16u + row_in_tile;
         uint qi1 = (base_tile + kt1) * 16u + row_in_tile;
         uvec4 q0 = quants.data[qi0];
@@ -216,17 +205,19 @@ void main() {
             }
             F32Buf(pc.e_bda).data[d] = mixed * 0.25;
         }
-    } else if (pc.mode == 3u) {
-        uint gid = gl_GlobalInvocationID.x;
-        if (gid >= 8192u) return;
-        F32Buf(pc.b_bda).data[gid] = F32Buf(pc.a_bda).data[gid & 2047u];
-    } else if (pc.mode == 4u) {
-        uint gid = gl_GlobalInvocationID.x;
-        if (gid >= 8192u) return;
-        uint c = gid >> 11;
-        uint d = gid & 2047u;
-        float w_inj = 2.0 * sigmoid(F32Buf(pc.e_bda).data[c]);
-        F32Buf res_hc = F32Buf(pc.a_bda);
-        res_hc.data[gid] = fma(w_inj, F32Buf(pc.d_bda).data[d], res_hc.data[gid]);
+    } else if (MODE_SPEC == 3u) {
+        // Vectorized 128-bit Init: dispatch (8, 1, 1) x 256 = 2048 vec4s (= 8192 floats)
+        uint gid_v4 = gl_GlobalInvocationID.x;
+        if (gid_v4 >= 2048u) return;
+        Vec4Buf(pc.b_bda).data[gid_v4] = Vec4Buf(pc.a_bda).data[gid_v4 & 511u];
+    } else if (MODE_SPEC == 4u) {
+        // Vectorized 128-bit Standalone Combine: dispatch (8, 1, 1) x 256 = 2048 vec4s
+        uint gid_v4 = gl_GlobalInvocationID.x;
+        if (gid_v4 >= 2048u) return;
+        uint c = gid_v4 >> 9;
+        uint d_v4 = gid_v4 & 511u;
+        vec4 w_inj = vec4(2.0 * sigmoid(F32Buf(pc.e_bda).data[c]));
+        Vec4Buf res_v4 = Vec4Buf(pc.a_bda);
+        res_v4.data[gid_v4] = fma(w_inj, Vec4Buf(pc.d_bda).data[d_v4], res_v4.data[gid_v4]);
     }
 }

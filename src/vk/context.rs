@@ -1,6 +1,32 @@
 use anyhow::{anyhow, Context, Result};
 use ash::vk;
 use std::ffi::{CStr, CString};
+use std::path::PathBuf;
+
+fn pipeline_cache_path() -> Option<PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("TEMP").map(PathBuf::from))?;
+    Some(base.join("strix-vk").join("vk_pipeline_cache.bin"))
+}
+
+const VK_COMPONENT_TYPE_BFLOAT16_KHR: vk::ComponentTypeKHR = vk::ComponentTypeKHR::from_raw(1000141000);
+
+fn comp_type_name(t: vk::ComponentTypeKHR) -> &'static str {
+    match t {
+        vk::ComponentTypeKHR::FLOAT16 => "f16",
+        vk::ComponentTypeKHR::FLOAT32 => "f32",
+        vk::ComponentTypeKHR::FLOAT64 => "f64",
+        vk::ComponentTypeKHR::SINT8 => "i8",
+        vk::ComponentTypeKHR::SINT16 => "i16",
+        vk::ComponentTypeKHR::SINT32 => "i32",
+        vk::ComponentTypeKHR::UINT8 => "u8",
+        vk::ComponentTypeKHR::UINT16 => "u16",
+        vk::ComponentTypeKHR::UINT32 => "u32",
+        x if x == VK_COMPONENT_TYPE_BFLOAT16_KHR => "bf16",
+        _ => "other",
+    }
+}
 
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
@@ -19,7 +45,11 @@ pub struct DeviceSummary {
     pub max_subgroup_size: u32,
     pub compute_queue_family: u32,
     pub coopmat_fp16_fp32_16x16x16: bool,
+    pub coopmat_i8_i32_16x16x16: bool,
+    pub coopmat_bf16_fp32_16x16x16: bool,
     pub coopmat_count: usize,
+    pub coopmat_configs: Vec<String>,
+    pub has_memory_priority: bool,
 }
 
 pub struct VkContext {
@@ -30,6 +60,7 @@ pub struct VkContext {
     pub queue: vk::Queue,
     pub compute_queue_family: u32,
     pub mem_props: vk::PhysicalDeviceMemoryProperties,
+    pub pipeline_cache: vk::PipelineCache,
     pub summary: DeviceSummary,
 }
 
@@ -87,6 +118,20 @@ impl VkContext {
             .to_string_lossy()
             .into_owned();
 
+        // Enumerate device extensions to opportunistically enable VK_EXT_memory_priority
+        let avail_exts = unsafe {
+            instance
+                .enumerate_device_extension_properties(physical_device)
+                .unwrap_or_default()
+        };
+        let has_ext = |target: &CStr| -> bool {
+            avail_exts.iter().any(|e| {
+                let ename = unsafe { CStr::from_ptr(e.extension_name.as_ptr()) };
+                ename == target
+            })
+        };
+        let has_memory_priority = has_ext(ash::ext::memory_priority::NAME);
+
         // Enumerate cooperative matrix properties
         let coop_inst = ash::khr::cooperative_matrix::Instance::new(&entry, &instance);
         let coopmat_props = unsafe {
@@ -104,6 +149,41 @@ impl VkContext {
                 && p.result_type == vk::ComponentTypeKHR::FLOAT32
                 && p.scope == vk::ScopeKHR::SUBGROUP
         });
+        let coopmat_i8_i32_16x16x16 = coopmat_props.iter().any(|p| {
+            p.m_size == 16
+                && p.n_size == 16
+                && p.k_size == 16
+                && p.a_type == vk::ComponentTypeKHR::SINT8
+                && p.b_type == vk::ComponentTypeKHR::SINT8
+                && p.c_type == vk::ComponentTypeKHR::SINT32
+                && p.result_type == vk::ComponentTypeKHR::SINT32
+                && p.scope == vk::ScopeKHR::SUBGROUP
+        });
+        let coopmat_bf16_fp32_16x16x16 = coopmat_props.iter().any(|p| {
+            p.m_size == 16
+                && p.n_size == 16
+                && p.k_size == 16
+                && p.a_type == VK_COMPONENT_TYPE_BFLOAT16_KHR
+                && p.b_type == VK_COMPONENT_TYPE_BFLOAT16_KHR
+                && p.c_type == vk::ComponentTypeKHR::FLOAT32
+                && p.result_type == vk::ComponentTypeKHR::FLOAT32
+                && p.scope == vk::ScopeKHR::SUBGROUP
+        });
+        let coopmat_configs: Vec<String> = coopmat_props
+            .iter()
+            .filter(|p| p.scope == vk::ScopeKHR::SUBGROUP)
+            .map(|p| {
+                format!(
+                    "{}x{}x{} {}*{}->{}",
+                    p.m_size,
+                    p.n_size,
+                    p.k_size,
+                    comp_type_name(p.a_type),
+                    comp_type_name(p.b_type),
+                    comp_type_name(p.result_type)
+                )
+            })
+            .collect();
 
         // Pick dedicated Async Compute queue family if present, else any COMPUTE queue
         let qf_props = unsafe { instance.get_physical_device_queue_family_properties(physical_device) };
@@ -129,7 +209,10 @@ impl VkContext {
             .queue_family_index(compute_queue_family)
             .queue_priorities(&priorities)];
 
-        let dev_exts = [ash::khr::cooperative_matrix::NAME.as_ptr()];
+        let mut dev_exts = vec![ash::khr::cooperative_matrix::NAME.as_ptr()];
+        if has_memory_priority {
+            dev_exts.push(ash::ext::memory_priority::NAME.as_ptr());
+        }
 
         let mut f11 = vk::PhysicalDeviceVulkan11Features::default()
             .storage_buffer16_bit_access(true);
@@ -148,11 +231,13 @@ impl VkContext {
             .maintenance4(true);
         let mut f_coop = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default()
             .cooperative_matrix(true);
+        let mut f_mem_prio = vk::PhysicalDeviceMemoryPriorityFeaturesEXT::default()
+            .memory_priority(true);
         let mut f_core = vk::PhysicalDeviceFeatures::default();
         f_core.shader_int16 = vk::TRUE;
         f_core.shader_int64 = vk::TRUE;
 
-        let dev_ci = vk::DeviceCreateInfo::default()
+        let mut dev_ci = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queue_ci)
             .enabled_extension_names(&dev_exts)
             .enabled_features(&f_core)
@@ -160,6 +245,9 @@ impl VkContext {
             .push_next(&mut f12)
             .push_next(&mut f13)
             .push_next(&mut f_coop);
+        if has_memory_priority {
+            dev_ci = dev_ci.push_next(&mut f_mem_prio);
+        }
 
         let device = unsafe {
             instance
@@ -168,6 +256,17 @@ impl VkContext {
         };
         let queue = unsafe { device.get_device_queue(compute_queue_family, 0) };
         let mem_props = unsafe { instance.get_physical_device_memory_properties(physical_device) };
+
+        // Load persistent disk-backed VkPipelineCache (speeds up multi-pipeline startup)
+        let init_cache_bytes = pipeline_cache_path()
+            .and_then(|p| std::fs::read(p).ok())
+            .unwrap_or_default();
+        let pcci = vk::PipelineCacheCreateInfo::default().initial_data(&init_cache_bytes);
+        let pipeline_cache = unsafe {
+            device
+                .create_pipeline_cache(&pcci, None)
+                .unwrap_or(vk::PipelineCache::null())
+        };
 
         let summary = DeviceSummary {
             name,
@@ -184,7 +283,11 @@ impl VkContext {
             max_subgroup_size: sg_ctrl_props.max_subgroup_size,
             compute_queue_family,
             coopmat_fp16_fp32_16x16x16,
+            coopmat_i8_i32_16x16x16,
+            coopmat_bf16_fp32_16x16x16,
             coopmat_count: coopmat_props.len(),
+            coopmat_configs,
+            has_memory_priority,
         };
 
         Ok(Self {
@@ -195,6 +298,7 @@ impl VkContext {
             queue,
             compute_queue_family,
             mem_props,
+            pipeline_cache,
             summary,
         })
     }
@@ -221,6 +325,17 @@ impl Drop for VkContext {
     fn drop(&mut self) {
         unsafe {
             let _ = self.device.device_wait_idle();
+            if self.pipeline_cache != vk::PipelineCache::null() {
+                if let Some(path) = pipeline_cache_path() {
+                    if let Ok(bytes) = self.device.get_pipeline_cache_data(self.pipeline_cache) {
+                        if let Some(parent) = path.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        let _ = std::fs::write(path, bytes);
+                    }
+                }
+                self.device.destroy_pipeline_cache(self.pipeline_cache, None);
+            }
             self.device.destroy_device(None);
             self.instance.destroy_instance(None);
         }

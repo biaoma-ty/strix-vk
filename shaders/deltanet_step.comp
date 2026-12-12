@@ -5,20 +5,17 @@
 #extension GL_KHR_shader_subgroup_shuffle : require
 
 // Kernel 3 (Optimized): Gated DeltaNet Recurrent State Update (32V/16QK/d=128)
-//   - Modes 1..3 (FP16 / BF16-RTN / BF16-SR) use full 128-bit uvec4 loads/stores
-//     (8 elements/lane x 16 lanes = 128-elem row -> 2 rows simultaneously per Wave32 = 512B burst!)
-//   - Mode 0 (FP32) uses 128-bit vec4 loads/stores (4 elements/lane x 32 lanes = 512B burst!)
+//   - Mode 0: FP32 (2 MiB/slot/layer)
+//   - Mode 1: FP16-RTN (1 MiB/slot/layer)
+//   - Mode 2: BF16-RTN (1 MiB/slot/layer)
+//   - Mode 3: BF16-SR  (1 MiB/slot/layer)
+//   - Mode 4: INT8-SR  (528 KiB/slot/layer = 524,288 B i8 quants + 16,384 B f32 row scales -> 1.94x smaller!)
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
-layout(buffer_reference, std430, buffer_reference_align = 16) buffer Vec4Buf {
-    vec4 data[];
-};
-layout(buffer_reference, std430, buffer_reference_align = 16) buffer Uvec4Buf {
-    uvec4 data[];
-};
-layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Buf {
-    float data[];
-};
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Vec4Buf  { vec4 data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Uvec4Buf { uvec4 data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8)  buffer Uvec2Buf { uvec2 data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  buffer F32Buf   { float data[]; };
 
 layout(push_constant) uniform PushConstants {
     uint64_t state_bda;
@@ -27,28 +24,33 @@ layout(push_constant) uniform PushConstants {
     uint64_t v_bda;     // [batch, 32, 128] FP32
     uint64_t gate_bda;  // [batch, 32, 2]   FP32 (alpha, beta)
     uint64_t out_bda;   // [batch, 32, 128] FP32
-    uint mode;          // 0=FP32, 1=FP16-RTN, 2=BF16-RTN, 3=BF16-SR
+    uint mode;          // 0=FP32, 1=FP16-RTN, 2=BF16-RTN, 3=BF16-SR, 4=INT8-SR
     uint step_seed;
 } pc;
 
-uint pcg_hash(uint v) {
-    uint state = v * 747796405u + 2891336453u;
-    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
-    return (word >> 22u) ^ word;
+uint init_rng(uint seed) {
+    uint x = seed;
+    x ^= x >> 16u;
+    x *= 0x7FEB352Du;
+    x ^= x >> 15u;
+    return (x == 0u) ? 0x9E3779B9u : x;
 }
-
+uint next_rng(inout uint s) {
+    s ^= s << 13u;
+    s ^= s >> 17u;
+    s ^= s << 5u;
+    return s;
+}
 uint f32_to_bf16_rtn(float x) {
     uint u = floatBitsToUint(x);
     uint lsb = (u >> 16u) & 1u;
     return (u + 0x7FFFu + lsb) >> 16u;
 }
-
 uint f32_to_bf16_sr(float x, uint rnd16) {
     uint u = floatBitsToUint(x);
     if ((u & 0x7F800000u) == 0x7F800000u) return u >> 16u;
     return (u + (rnd16 & 0xFFFFu)) >> 16u;
 }
-
 vec4 unpack_bf16_x4(uvec2 p) {
     return vec4(
         uintBitsToFloat((p.x & 0xFFFFu) << 16u),
@@ -57,29 +59,53 @@ vec4 unpack_bf16_x4(uvec2 p) {
         uintBitsToFloat(p.y & 0xFFFF0000u)
     );
 }
-
 uvec2 pack_bf16_rtn_x4(vec4 v) {
     return uvec2(
         f32_to_bf16_rtn(v.x) | (f32_to_bf16_rtn(v.y) << 16u),
         f32_to_bf16_rtn(v.z) | (f32_to_bf16_rtn(v.w) << 16u)
     );
 }
-
-uvec2 pack_bf16_sr_x4(vec4 v, uint seed) {
-    uint r0 = pcg_hash(seed);
-    uint r1 = pcg_hash(seed ^ 0x9E3779B9u);
+uvec2 pack_bf16_sr_x4(vec4 v, inout uint rng) {
+    uint r0 = next_rng(rng);
+    uint r1 = next_rng(rng);
     return uvec2(
         f32_to_bf16_sr(v.x, r0) | (f32_to_bf16_sr(v.y, r0 >> 16u) << 16u),
         f32_to_bf16_sr(v.z, r1) | (f32_to_bf16_sr(v.w, r1 >> 16u) << 16u)
     );
 }
-
-// Fast 16-lane half-subgroup sum reduction (2 independent 16-lane rows per Wave32)
+vec4 unpack_i8x4(uint u, float sc) {
+    return vec4(
+        float(bitfieldExtract(int(u),  0, 8)),
+        float(bitfieldExtract(int(u),  8, 8)),
+        float(bitfieldExtract(int(u), 16, 8)),
+        float(bitfieldExtract(int(u), 24, 8))
+    ) * sc;
+}
+uint pack_i8x4_sr(vec4 v, float inv_sc, inout uint rng) {
+    uint r0 = next_rng(rng);
+    uint r1 = next_rng(rng);
+    vec4 sv = v * inv_sc;
+    int q0 = clamp(int(floor(sv.x + float(r0 & 0xFFFFu) * (1.0 / 65536.0))), -127, 127);
+    int q1 = clamp(int(floor(sv.y + float(r0 >> 16u)    * (1.0 / 65536.0))), -127, 127);
+    int q2 = clamp(int(floor(sv.z + float(r1 & 0xFFFFu) * (1.0 / 65536.0))), -127, 127);
+    int q3 = clamp(int(floor(sv.w + float(r1 >> 16u)    * (1.0 / 65536.0))), -127, 127);
+    return (uint(q0) & 0xFFu)
+         | ((uint(q1) & 0xFFu) << 8u)
+         | ((uint(q2) & 0xFFu) << 16u)
+         | ((uint(q3) & 0xFFu) << 24u);
+}
 float reduce_half16(float x) {
     x += subgroupShuffleXor(x, 8u);
     x += subgroupShuffleXor(x, 4u);
     x += subgroupShuffleXor(x, 2u);
     x += subgroupShuffleXor(x, 1u);
+    return x;
+}
+float reduce_max_half16(float x) {
+    x = max(x, subgroupShuffleXor(x, 8u));
+    x = max(x, subgroupShuffleXor(x, 4u));
+    x = max(x, subgroupShuffleXor(x, 2u));
+    x = max(x, subgroupShuffleXor(x, 1u));
     return x;
 }
 
@@ -88,7 +114,6 @@ void main() {
     uint seq = gl_WorkGroupID.y;
     uint head = wg_x >> 1;
     uint row_half = wg_x & 1u;
-    // Exact qwen4exp / gated_delta_net.comp mapping: iq1 = head_id % 16 (NOT head_id / 2!)
     uint qk_head = head & 15u;
 
     uint sg = gl_SubgroupID;              // 0..3
@@ -108,7 +133,6 @@ void main() {
     uint row_start = row_half * 64u + sg * 16u;
 
     if (pc.mode == 0u) {
-        // FP32 path: 32 lanes cover 1 row of 128 floats (4 floats/lane = 128-bit vec4)
         uint qk_vec4 = (seq * 16u + qk_head) * 32u + lane;
         vec4 k4 = kbuf.data[qk_vec4];
         vec4 q4 = qbuf.data[qk_vec4];
@@ -122,16 +146,51 @@ void main() {
             float v_hat = subgroupAdd(dot(s, k4));
             float delta = beta * (vbuf.data[v_base + j] - v_hat);
             vec4 s_new = fma(vec4(delta), k4, s);
-            float o_j = subgroupAdd(dot(s_new, q4)) * 0.08838834764831845; // 1 / sqrt(128)
+            float o_j = subgroupAdd(dot(s_new, q4)) * 0.08838834764831845;
             if (lane == 0u) obuf.data[v_base + j] = o_j;
             s_f32.data[s_idx] = s_new;
         }
-    } else {
-        // 16-bit paths (FP16 / BF16-RTN / BF16-SR):
-        // 16 lanes cover 1 row of 128 elems (8 elems/lane = 128-bit uvec4 -> 2 rows/Wave32 = 512B burst!)
+    } else if (pc.mode == 4u) {
         uint lane16 = lane & 15u;
-        uint row_parity = lane >> 4; // 0 or 1 -> 2 adjacent rows processed simultaneously!
+        uint row_parity = lane >> 4;
+        uint qk_base = (seq * 16u + qk_head) * 32u + lane16 * 2u;
+        vec4 k_lo = kbuf.data[qk_base + 0u];
+        vec4 k_hi = kbuf.data[qk_base + 1u];
+        vec4 q_lo = qbuf.data[qk_base + 0u];
+        vec4 q_hi = qbuf.data[qk_base + 1u];
 
+        uint64_t slot_bda = pc.state_bda + uint64_t(seq) * 540672ul;
+        Uvec2Buf s_q  = Uvec2Buf(slot_bda);
+        F32Buf   s_sc = F32Buf(slot_bda + 524288ul);
+        uint head_off = head * (128u * 16u);
+        uint sc_base  = head * 128u;
+        uint rng = init_rng((pc.step_seed * 2654435761u) ^ (seq * 104729u) ^ (head * 4099u) ^ (gl_LocalInvocationID.x * 131u) ^ (row_half * 17u));
+
+        for (uint r = 0u; r < 16u; r += 2u) {
+            uint j = row_start + r + row_parity;
+            uint s_idx = head_off + j * 16u + lane16;
+            uvec2 raw = s_q.data[s_idx];
+            float sc_a = s_sc.data[sc_base + j] * alpha;
+            vec4 s_lo = unpack_i8x4(raw.x, sc_a);
+            vec4 s_hi = unpack_i8x4(raw.y, sc_a);
+
+            float v_hat = reduce_half16(dot(s_lo, k_lo) + dot(s_hi, k_hi));
+            float delta = beta * (vbuf.data[v_base + j] - v_hat);
+            vec4 sn_lo = fma(vec4(delta), k_lo, s_lo);
+            vec4 sn_hi = fma(vec4(delta), k_hi, s_hi);
+            float o_j = reduce_half16(dot(sn_lo, q_lo) + dot(sn_hi, q_hi)) * 0.08838834764831845;
+            if (lane16 == 0u) obuf.data[v_base + j] = o_j;
+
+            vec4 al = abs(sn_lo); vec4 ah = abs(sn_hi);
+            float rmax = reduce_max_half16(max(max(max(al.x, al.y), max(al.z, al.w)), max(max(ah.x, ah.y), max(ah.z, ah.w))));
+            float new_sc = rmax * (1.0 / 127.0);
+            float inv_sc = (rmax > 1e-30) ? (127.0 / rmax) : 0.0;
+            if (lane16 == 0u) s_sc.data[sc_base + j] = new_sc;
+            s_q.data[s_idx] = uvec2(pack_i8x4_sr(sn_lo, inv_sc, rng), pack_i8x4_sr(sn_hi, inv_sc, rng));
+        }
+    } else {
+        uint lane16 = lane & 15u;
+        uint row_parity = lane >> 4;
         uint qk_base = (seq * 16u + qk_head) * 32u + lane16 * 2u;
         vec4 k_lo = kbuf.data[qk_base + 0u];
         vec4 k_hi = kbuf.data[qk_base + 1u];
@@ -139,8 +198,8 @@ void main() {
         vec4 q_hi = qbuf.data[qk_base + 1u];
 
         Uvec4Buf s_16 = Uvec4Buf(pc.state_bda);
-        uint head_off = (seq * 32u + head) * (128u * 16u); // 16 uvec4s per 128-elem row!
-        uint seed_base = (pc.step_seed * 2654435761u) ^ (seq * 104729u) ^ (head * 4099u) ^ (lane16 * 131u);
+        uint head_off = (seq * 32u + head) * (128u * 16u);
+        uint rng = init_rng((pc.step_seed * 2654435761u) ^ (seq * 104729u) ^ (head * 4099u) ^ (gl_LocalInvocationID.x * 131u) ^ (row_half * 17u));
 
         for (uint r = 0u; r < 16u; r += 2u) {
             uint j = row_start + r + row_parity;
@@ -174,8 +233,7 @@ void main() {
             } else if (pc.mode == 2u) {
                 packed = uvec4(pack_bf16_rtn_x4(sn_lo), pack_bf16_rtn_x4(sn_hi));
             } else {
-                uint sd = seed_base ^ (j * 257u);
-                packed = uvec4(pack_bf16_sr_x4(sn_lo, sd), pack_bf16_sr_x4(sn_hi, sd ^ 0x517CC1B7u));
+                packed = uvec4(pack_bf16_sr_x4(sn_lo, rng), pack_bf16_sr_x4(sn_hi, rng));
             }
             s_16.data[s_idx] = packed;
         }

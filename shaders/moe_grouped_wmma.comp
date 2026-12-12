@@ -55,13 +55,16 @@ shared uvec4 smem_A[32 * 5]; // 2.5 KiB: [M=32, K=32] fp16 RowMajor
 shared uvec4 smem_B[64 * 5]; // 5.0 KiB: [N=64, K=32] fp16 -> B=W^T [K, N] is ColumnMajor(stride=5 uvec4s)!
 shared float smem_C[16 * 64]; // 4.0 KiB: bounds-safe staging for 16x64 output slice
 
-uvec4 unpack_8_nibbles_to_f16x8(uint w, float sc) {
-    // 8 nibbles -> 8 fp16s packed into 4 uint32s (= 1 uvec4 = 128-bit ds_write_b128!)
-    uint p0 = packHalf2x16(vec2(float(int((w)       & 0xFu) - 8) * sc, float(int((w >> 4)  & 0xFu) - 8) * sc));
-    uint p1 = packHalf2x16(vec2(float(int((w >> 8)  & 0xFu) - 8) * sc, float(int((w >> 12) & 0xFu) - 8) * sc));
-    uint p2 = packHalf2x16(vec2(float(int((w >> 16) & 0xFu) - 8) * sc, float(int((w >> 20) & 0xFu) - 8) * sc));
-    uint p3 = packHalf2x16(vec2(float(int((w >> 24) & 0xFu) - 8) * sc, float(int((w >> 28) & 0xFu) - 8) * sc));
-    return uvec4(p0, p1, p2, p3);
+const f16vec2 C_NIB_BIAS = f16vec2(-1032.0hf);
+
+uvec4 unpack_8_nibbles_to_f16x8(uint w, float16_t sc) {
+    // Zero-cvt RDNA 3.5 FP16x2 magic-exponent unpack (v_and_or_b32 + v_pk_add_f16 + v_pk_mul_f16)!
+    f16vec2 s2 = f16vec2(sc);
+    f16vec2 p0 = (unpackFloat2x16((w          & 0x000F000Fu) | 0x64006400u) + C_NIB_BIAS) * s2;
+    f16vec2 p1 = (unpackFloat2x16(((w >> 4u)  & 0x000F000Fu) | 0x64006400u) + C_NIB_BIAS) * s2;
+    f16vec2 p2 = (unpackFloat2x16(((w >> 8u)  & 0x000F000Fu) | 0x64006400u) + C_NIB_BIAS) * s2;
+    f16vec2 p3 = (unpackFloat2x16(((w >> 12u) & 0x000F000Fu) | 0x64006400u) + C_NIB_BIAS) * s2;
+    return uvec4(packFloat2x16(p0), packFloat2x16(p1), packFloat2x16(p2), packFloat2x16(p3));
 }
 
 void main() {
@@ -110,7 +113,7 @@ void main() {
         // 2. Coalesced 64-bit Q4 load + 128-bit conflict-free LDS stores into smem_B
         uint row_idx = (w_base_tile + kt) * 16u + b_r_in_tile;
         uvec2 q2 = quants.data[row_idx * 2u + b_half];
-        float sc = float(scales.data[row_idx]);
+        float16_t sc = scales.data[row_idx];
         uint sb_off = b_row * 5u + b_half * 2u;
         smem_B[sb_off + 0u] = unpack_8_nibbles_to_f16x8(q2.x, sc);
         smem_B[sb_off + 1u] = unpack_8_nibbles_to_f16x8(q2.y, sc);

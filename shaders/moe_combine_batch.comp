@@ -2,21 +2,21 @@
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 
-// Path B 128-bit FP16 Atomic-Free MoE Combine (8 routed + 1 gated shared -> block_out[B, 2048] F32)!
-//   Dispatch (1, B, 1) x 256 threads = 256 uvec4s (= 2048 FP16s) per token -> HALF the DRAM traffic!
+// Path B 128-bit FP16 Atomic-Free MoE Combine (8 routed + 1 gated shared -> block_out_f16[B, 2048])!
+//   Dispatch (1, B, 1) x 256 threads = 256 uvec4s (= 2048 FP16s) per token -> single 128-bit coalesced FP16 write!
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
-layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Uvec4InBuf  { uvec4 data[]; };
-layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Vec4OutBuf { vec4 data[]; };
-layout(buffer_reference, std430, buffer_reference_align = 4)  readonly buffer F32InBuf    { float data[]; };
-layout(buffer_reference, std430, buffer_reference_align = 4)  readonly buffer U32Buf      { uint data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Uvec4InBuf   { uvec4 data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Uvec4OutBuf { uvec4 data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  readonly buffer F32InBuf     { float data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  readonly buffer U32Buf       { uint data[]; };
 
 layout(push_constant) uniform PushConstants {
     uint64_t sorted_out_bda;   // [B*9, 2048] FP16 (256 uvec4s/row!)
     uint64_t tok_to_sorted_bda;// [B*8] u32
     uint64_t topk_w_bda;       // [B*8] F32
     uint64_t shared_gate_bda;  // [B] F32
-    uint64_t block_out_bda;    // [B, 2048] F32 (512 vec4s/row!)
+    uint64_t block_out_bda;    // [B, 2048] FP16 (256 uvec4s/row!)
     uint batch;
     uint _pad;
 } pc;
@@ -43,7 +43,8 @@ void main() {
         sum1 = fma(w, vec4(unpackHalf2x16(hr.z), unpackHalf2x16(hr.w)), sum1);
     }
 
-    Vec4OutBuf obuf = Vec4OutBuf(pc.block_out_bda);
-    obuf.data[tok * 512u + tid * 2u + 0u] = sum0;
-    obuf.data[tok * 512u + tid * 2u + 1u] = sum1;
+    Uvec4OutBuf(pc.block_out_bda).data[tok * 256u + tid] = uvec4(
+        packHalf2x16(sum0.xy), packHalf2x16(sum0.zw),
+        packHalf2x16(sum1.xy), packHalf2x16(sum1.zw)
+    );
 }

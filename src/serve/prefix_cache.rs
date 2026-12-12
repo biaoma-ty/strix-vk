@@ -3,7 +3,7 @@ use ash::vk;
 use std::collections::HashMap;
 use std::time::Instant;
 
-use crate::model::path_b::{PagedStatePool, KV_PAGE_SIZE};
+use crate::model::path_b::{deltanet_layer_stride, PagedStatePool, KV_PAGE_SIZE};
 use crate::vk::allocator::UmaBuffer;
 use crate::vk::{GpuProfiler, UmaAllocator, VkContext};
 
@@ -34,6 +34,9 @@ struct CacheEntry {
     hash: u64,
     snap_slot: usize,
     qsa_pages: Vec<u32>,
+    /// Optional 1-layer `blk.40` MTP QSA KV snapshot (`[plen, 2, 256]` FP16 for K & V; ~2 KiB/tok).
+    /// Enables multi-turn / prefix-cached solo chats to stay on full-speed Hybrid MTP!
+    mtp_kv: Option<(Vec<u8>, Vec<u8>)>,
     last_used_tick: u64,
     hit_count: u64,
 }
@@ -68,8 +71,7 @@ impl PrefixStateCache {
         deltanet_mode: u32,
     ) -> Result<Self> {
         let t0 = Instant::now();
-        let dn_elem_bytes = if deltanet_mode == 0 { 4u64 } else { 2u64 };
-        let dn_stride = 32 * 128 * 128 * dn_elem_bytes;
+        let dn_stride = deltanet_layer_stride(deltanet_mode) as u64;
         let cap = max_entries.max(1);
 
         let mut dn_states = Vec::with_capacity(n_dn_layers);
@@ -204,6 +206,19 @@ impl PrefixStateCache {
         slot_id: u32,
         prefix_tokens: &[u32],
     ) -> Result<bool> {
+        self.insert_from_slot_with_mtp(pool, ctx, prof, slot_id, prefix_tokens, None)
+    }
+
+    /// Snapshot `slot_id`'s recurrent state + refcount-retain its QSA KV pages + optional `blk.40` MTP KV!
+    pub fn insert_from_slot_with_mtp(
+        &mut self,
+        pool: &mut PagedStatePool,
+        ctx: &VkContext,
+        prof: &GpuProfiler,
+        slot_id: u32,
+        prefix_tokens: &[u32],
+        mtp_kv_src: Option<(&UmaBuffer, &UmaBuffer)>,
+    ) -> Result<bool> {
         if self.max_entries == 0 {
             return Ok(false);
         }
@@ -211,10 +226,19 @@ impl PrefixStateCache {
         if plen == 0 || plen % KV_PAGE_SIZE != 0 {
             return Err(anyhow!("PrefixStateCache length {plen} must be a positive multiple of {KV_PAGE_SIZE}"));
         }
+        let mtp_bytes_len = plen * 2 * 256 * 2;
         self.tick += 1;
         if let Some(existing_idx) = self.contains_exact(prefix_tokens) {
             if let Some(ref mut e) = self.entries[existing_idx] {
                 e.last_used_tick = self.tick;
+                if e.mtp_kv.is_none() {
+                    if let Some((kb, vb)) = mtp_kv_src {
+                        e.mtp_kv = Some((
+                            kb.as_bytes()[..mtp_bytes_len].to_vec(),
+                            vb.as_bytes()[..mtp_bytes_len].to_vec(),
+                        ));
+                    }
+                }
             }
             return Ok(false);
         }
@@ -279,12 +303,20 @@ impl PrefixStateCache {
             );
         })?;
 
+        let mtp_kv = mtp_kv_src.map(|(kb, vb)| {
+            (
+                kb.as_bytes()[..mtp_bytes_len].to_vec(),
+                vb.as_bytes()[..mtp_bytes_len].to_vec(),
+            )
+        });
+
         let h = hash_tokens(prefix_tokens);
         self.entries[snap_slot] = Some(CacheEntry {
             tokens: prefix_tokens.to_vec(),
             hash: h,
             snap_slot,
             qsa_pages,
+            mtp_kv,
             last_used_tick: self.tick,
             hit_count: 0,
         });
@@ -365,6 +397,33 @@ impl PrefixStateCache {
         self.stats.tokens_saved += plen as u64;
         self.stats.total_restore_ms += gpu_sec * 1e3;
         Ok((plen, gpu_sec))
+    }
+
+    pub fn entry_has_mtp_kv(&self, entry_idx: usize) -> bool {
+        self.entries
+            .get(entry_idx)
+            .and_then(|o| o.as_ref())
+            .map(|e| e.mtp_kv.is_some())
+            .unwrap_or(false)
+    }
+
+    /// Copy a cached `blk.40` MTP KV snapshot directly into `SpeculativeEngine`'s KV buffers (< 0.05 ms!).
+    pub fn restore_mtp_kv(
+        &self,
+        entry_idx: usize,
+        dst_k: &mut UmaBuffer,
+        dst_v: &mut UmaBuffer,
+    ) -> Option<usize> {
+        let entry = self.entries.get(entry_idx)?.as_ref()?;
+        let (ref kb, ref vb) = entry.mtp_kv.as_ref()?;
+        let n = kb.len();
+        if n <= dst_k.size as usize && n <= dst_v.size as usize {
+            dst_k.as_bytes_mut()[..n].copy_from_slice(kb);
+            dst_v.as_bytes_mut()[..n].copy_from_slice(vb);
+            Some(entry.tokens.len())
+        } else {
+            None
+        }
     }
 
     pub fn record_miss(&mut self) {

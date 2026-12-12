@@ -9,13 +9,23 @@ use clap::{Parser, Subcommand};
 use std::io::Write;
 use std::time::Instant;
 
-use model::mtp::{SpecMode, SpeculativeEngine};
+use model::mtp::{SpecMode, SpeculativeEngine, DEFAULT_MTP_SHORTLIST};
 use model::path_b::{BatchTokenInput, PathBEngine};
 use model::qwen4::Qwen4Engine;
 use model::tokenizer::ChatMessage;
 use serve::engine::{DualPathEngine, IncomingRequest, SamplingParams};
 use serve::http_server;
 use vk::{GpuProfiler, UmaAllocator, VkContext};
+
+fn parse_deltanet_mode(s: &str) -> u32 {
+    match s {
+        "fp32" => 0,
+        "fp16" => 1,
+        "bf16-rtn" => 2,
+        "int8-sr" => 4,
+        _ => 3,
+    }
+}
 
 fn resolve_model_path(model: Option<String>) -> Result<String> {
     if let Some(p) = model {
@@ -52,6 +62,8 @@ enum Cmd {
     BenchDeltanet,
     /// Run full Phase 1 verification & micro-benchmark suite
     All,
+    /// Live GPU-vs-CPU numerical verification of all Path A, Path B WMMA, WY DeltaNet, FA2 & MTP kernels
+    VerifyKernels,
     /// Path A barrier & kernel micro-diagnostics
     Diag,
     /// Phase 2: End-to-End Path A single-CB inference on Qwen4-35B-A3B GGUF
@@ -65,7 +77,7 @@ enum Cmd {
         max_tokens: usize,
         #[arg(long, default_value_t = 2048)]
         max_ctx: usize,
-        /// DeltaNet state precision: fp32 | fp16 | bf16-rtn | bf16-sr
+        /// DeltaNet state precision: fp32 | fp16 | bf16-rtn | bf16-sr | int8-sr
         #[arg(long, default_value = "bf16-sr")]
         deltanet: String,
         /// Use Q4_T16x32 (faster) instead of Q8_T16x32 for output.weight LM head
@@ -86,6 +98,9 @@ enum Cmd {
         /// Native blk.40 MTP draft length (1..3)
         #[arg(long, default_value_t = 1)]
         mtp_draft: usize,
+        /// Lossless shortlist vocab size for blk.40 MTP LM head (0 = full 248320, default 65536)
+        #[arg(long, default_value_t = DEFAULT_MTP_SHORTLIST)]
+        mtp_shortlist: usize,
     },
     /// Phase 3: Verify Path B batched inference vs Path A (equivalence + zero cross-slot leakage)
     VerifyPathB {
@@ -153,7 +168,7 @@ enum Cmd {
         max_ctx: usize,
         #[arg(long, default_value_t = 32)]
         prefix_cache_slots: usize,
-        /// DeltaNet state precision: fp32 | fp16 | bf16-rtn | bf16-sr
+        /// DeltaNet state precision: fp32 | fp16 | bf16-rtn | bf16-sr | int8-sr
         #[arg(long, default_value = "bf16-sr")]
         deltanet: String,
         /// Use Q4_T16x32 (faster) instead of Q8_T16x32 for output.weight LM head
@@ -171,6 +186,9 @@ enum Cmd {
         /// Native blk.40 MTP draft length (1..3)
         #[arg(long, default_value_t = 1)]
         mtp_draft: usize,
+        /// Lossless shortlist vocab size for blk.40 MTP LM head (0 = full 248320, default 65536)
+        #[arg(long, default_value_t = DEFAULT_MTP_SHORTLIST)]
+        mtp_shortlist: usize,
     },
     /// Phase 4B: Verify & Benchmark Native blk.40 MTP, Prompt Lookup, Hybrid Speculation & Path B Gumbel-Max Sampling
     BenchSpec {
@@ -185,6 +203,9 @@ enum Cmd {
         output_q4: bool,
         #[arg(long, default_value_t = true)]
         ple_ram: bool,
+        /// Lossless shortlist vocab size for blk.40 MTP LM head (0 = full 248320, default 65536)
+        #[arg(long, default_value_t = DEFAULT_MTP_SHORTLIST)]
+        mtp_shortlist: usize,
     },
 }
 
@@ -219,9 +240,16 @@ fn print_probe(ctx: &VkContext, alloc: &UmaAllocator) {
         alloc.zero_copy_mem_type()
     );
     println!(
-        "  CoopMat KHR       : {} configs | 16x16x16 FP16->FP32 = {}",
-        s.coopmat_count, s.coopmat_fp16_fp32_16x16x16
+        "  CoopMat KHR       : {} configs | FP16->FP32={} | BF16->FP32={} | I8->I32={}",
+        s.coopmat_count,
+        s.coopmat_fp16_fp32_16x16x16,
+        s.coopmat_bf16_fp32_16x16x16,
+        s.coopmat_i8_i32_16x16x16
     );
+    if !s.coopmat_configs.is_empty() {
+        println!("  CoopMat Subgroup  : {}", s.coopmat_configs.join(", "));
+    }
+    println!("  Memory Priority   : VK_EXT_memory_priority={}", s.has_memory_priority);
     for (idx, size, budget, usage, dev_local) in ctx.query_memory_budget() {
         println!(
             "  Heap[{idx}] {:<11}: size={:.2} GiB | budget={:.2} GiB | usage={:.2} GiB",
@@ -262,6 +290,10 @@ fn main() -> Result<()> {
             bench::moe_wmma::run(&ctx, &alloc, &prof)?;
             bench::deltanet::run(&ctx, &alloc, &prof)
         }
+        Cmd::VerifyKernels => {
+            print_probe(&ctx, &alloc);
+            bench::verify_kernels::run(&ctx, &alloc, &prof)
+        }
         Cmd::Diag => bench::diag::run(&ctx, &alloc, &prof),
         Cmd::Run {
             model,
@@ -275,18 +307,16 @@ fn main() -> Result<()> {
             profile,
             speculative,
             mtp_draft,
+            mtp_shortlist,
         } => {
-            let dn_mode = match deltanet.as_str() {
-                "fp32" => 0,
-                "fp16" => 1,
-                "bf16-rtn" => 2,
-                _ => 3,
-            };
+            let dn_mode = parse_deltanet_mode(&deltanet);
             let spec_mode = SpecMode::parse(&speculative);
             let model = resolve_model_path(model)?;
             let mut engine = Qwen4Engine::load(&ctx, &alloc, &model, max_ctx, dn_mode, !output_q4)?;
             let mut spec_eng = if spec_mode != SpecMode::Off {
-                Some(SpeculativeEngine::new(&engine, &ctx, &alloc, spec_mode, mtp_draft)?)
+                Some(SpeculativeEngine::new_with_shortlist(
+                    &engine, &ctx, &alloc, spec_mode, mtp_draft, mtp_shortlist,
+                )?)
             } else {
                 None
             };
@@ -455,12 +485,7 @@ fn main() -> Result<()> {
             deltanet,
             output_q4,
         } => {
-            let dn_mode = match deltanet.as_str() {
-                "fp32" => 0,
-                "fp16" => 1,
-                "bf16-rtn" => 2,
-                _ => 3,
-            };
+            let dn_mode = parse_deltanet_mode(&deltanet);
             let model = resolve_model_path(model)?;
             let mut engine = Qwen4Engine::load(&ctx, &alloc, &model, 512, dn_mode, !output_q4)?;
 
@@ -597,12 +622,7 @@ fn main() -> Result<()> {
             continuous,
             profile,
         } => {
-            let dn_mode = match deltanet.as_str() {
-                "fp32" => 0,
-                "fp16" => 1,
-                "bf16-rtn" => 2,
-                _ => 3,
-            };
+            let dn_mode = parse_deltanet_mode(&deltanet);
             let batch_list: Vec<usize> = batches
                 .split(',')
                 .filter_map(|s| s.trim().parse::<usize>().ok())
@@ -914,12 +934,7 @@ fn main() -> Result<()> {
             output_q4,
             ple_ram,
         } => {
-            let dn_mode = match deltanet.as_str() {
-                "fp32" => 0,
-                "fp16" => 1,
-                "bf16-rtn" => 2,
-                _ => 3,
-            };
+            let dn_mode = parse_deltanet_mode(&deltanet);
             let max_slots = burst_size.max(16);
             let model = resolve_model_path(model)?;
             let mut path_a = Qwen4Engine::load(&ctx, &alloc, &model, 2048, dn_mode, !output_q4)?;
@@ -1230,13 +1245,9 @@ fn main() -> Result<()> {
             thinking,
             speculative,
             mtp_draft,
+            mtp_shortlist,
         } => {
-            let dn_mode = match deltanet.as_str() {
-                "fp32" => 0,
-                "fp16" => 1,
-                "bf16-rtn" => 2,
-                _ => 3,
-            };
+            let dn_mode = parse_deltanet_mode(&deltanet);
             let spec_mode = SpecMode::parse(&speculative);
             let model = resolve_model_path(model)?;
             let path_a = Qwen4Engine::load(&ctx, &alloc, &model, max_ctx, dn_mode, !output_q4)?;
@@ -1250,6 +1261,7 @@ fn main() -> Result<()> {
                 dn_mode,
                 spec_mode,
                 mtp_draft,
+                mtp_shortlist,
             )?;
             if ple_ram {
                 dual.path_a.warmup_ple_ram()?;
@@ -1265,16 +1277,14 @@ fn main() -> Result<()> {
             deltanet,
             output_q4,
             ple_ram,
+            mtp_shortlist,
         } => {
-            let dn_mode = match deltanet.as_str() {
-                "fp32" => 0,
-                "fp16" => 1,
-                "bf16-rtn" => 2,
-                _ => 3,
-            };
+            let dn_mode = parse_deltanet_mode(&deltanet);
             let model = resolve_model_path(model)?;
             let mut engine = Qwen4Engine::load(&ctx, &alloc, &model, 2048, dn_mode, !output_q4)?;
-            let mut spec = SpeculativeEngine::new(&engine, &ctx, &alloc, SpecMode::Hybrid, 2)?;
+            let mut spec = SpeculativeEngine::new_with_shortlist(
+                &engine, &ctx, &alloc, SpecMode::Hybrid, 2, mtp_shortlist,
+            )?;
             let _ = engine
                 .gguf
                 .shrink_to_runtime_tensors(&["token_embd.weight", "per_layer_token_embd.weight"]);

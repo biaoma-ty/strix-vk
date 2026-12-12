@@ -5,9 +5,11 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 
-// High-Occupancy 8-Wave32 Split-K Path A MoE Down GEMV + Weighted Reduction across 9 experts!
+// High-Occupancy 8-Wave32 Split-K Path A MoE Down GEMV + 2x-Expert Unrolled Dual-Burst Reduction!
 // Dispatch (2048/16 = 128, 1, 1) x 256 threads (8 Wave32s) = 1,024 Wave32s (80% GPU occupancy)!
-// For K=512 (16 K-tiles), 8 Wave32s x 2 half_k = ALL 16 K-tiles in parallel (ZERO K-loop per expert)!
+//   - Zero-cvt pair-interleaved Q4 FP16x2 magic-exponent unpack (0x64006400) + Nontemporal weights!
+//   - Unrolls 2 random experts in flight simultaneously (pairs 0+1, 2+3, 4+5, 6+7, then shared 8)
+//     to hide random-expert LPDDR5X DRAM latency across all 40 MoE layers!
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer QuantsBuf { uvec4 data[]; };
@@ -32,20 +34,14 @@ layout(push_constant) uniform PushConstants {
 
 shared float smem_k[8][16];
 
+const f16vec2 C_NIB_BIAS = f16vec2(-1032.0hf);
+
 float dot_u32_nibbles(uint word, vec4 x0, vec4 x1) {
-    vec4 w0 = vec4(
-        float(int((word)       & 0xFu) - 8),
-        float(int((word >> 4)  & 0xFu) - 8),
-        float(int((word >> 8)  & 0xFu) - 8),
-        float(int((word >> 12) & 0xFu) - 8)
-    );
-    vec4 w1 = vec4(
-        float(int((word >> 16) & 0xFu) - 8),
-        float(int((word >> 20) & 0xFu) - 8),
-        float(int((word >> 24) & 0xFu) - 8),
-        float(int((word >> 28) & 0xFu) - 8)
-    );
-    return dot(w0, x0) + dot(w1, x1);
+    f16vec2 p0 = unpackFloat2x16((word          & 0x000F000Fu) | 0x64006400u) + C_NIB_BIAS;
+    f16vec2 p1 = unpackFloat2x16(((word >> 4u)  & 0x000F000Fu) | 0x64006400u) + C_NIB_BIAS;
+    f16vec2 p2 = unpackFloat2x16(((word >> 8u)  & 0x000F000Fu) | 0x64006400u) + C_NIB_BIAS;
+    f16vec2 p3 = unpackFloat2x16(((word >> 12u) & 0x000F000Fu) | 0x64006400u) + C_NIB_BIAS;
+    return dot(vec4(p0, p1), x0) + dot(vec4(p2, p3), x1);
 }
 
 void main() {
@@ -71,29 +67,76 @@ void main() {
     F32Buf ew   = F32Buf(pc.expert_w_bda);
 
     float total = 0.0;
-    for (uint slot = 0u; slot < 9u; slot++) {
-        bool is_shared = (slot == 8u);
-        uint eid = is_shared ? 0u : eids.data[slot];
-        float weight = ew.data[slot];
 
-        QuantsBuf dq = is_shared ? dq_sh : dq_exp;
-        ScalesBuf ds = is_shared ? ds_sh : ds_exp;
-        uint base_tile = (eid * num_n_tiles + n_tile) * num_k_tiles;
-        uint mid_base_v4 = (slot * pc.k) >> 2;
+    if (num_k_tiles == 16u) {
+        // Fast path (Qwen4 K=512): 2x-expert unrolled dual simultaneous DRAM bursts!
+        for (uint slot = 0u; slot < 8u; slot += 2u) {
+            uint eid0 = eids.data[slot + 0u];
+            uint eid1 = eids.data[slot + 1u];
+            float w0  = ew.data[slot + 0u];
+            float w1  = ew.data[slot + 1u];
 
-        float acc = 0.0;
-        for (uint kt = kt_mine; kt < num_k_tiles; kt += 16u) {
-            uint q_idx = (base_tile + kt) * 16u + row_in_tile;
-            uvec4 q = dq.data[q_idx];
-            float sc = float(ds.data[q_idx]);
-            uint xv = mid_base_v4 + kt * 8u;
+            uint qi0 = ((eid0 * num_n_tiles + n_tile) * 16u + kt_mine) * 16u + row_in_tile;
+            uint qi1 = ((eid1 * num_n_tiles + n_tile) * 16u + kt_mine) * 16u + row_in_tile;
+
+            // Issue BOTH independent random-expert DRAM bursts back-to-back!
+            uvec4 q0 = dq_exp.data[qi0];
+            uvec4 q1 = dq_exp.data[qi1];
+            float sc0 = float(ds_exp.data[qi0]) * w0;
+            float sc1 = float(ds_exp.data[qi1]) * w1;
+
+            uint xv0 = ((slot + 0u) * 128u) + kt_mine * 8u;
+            float s0 = dot_u32_nibbles(q0.x, mid.data[xv0 + 0u], mid.data[xv0 + 1u])
+                     + dot_u32_nibbles(q0.y, mid.data[xv0 + 2u], mid.data[xv0 + 3u])
+                     + dot_u32_nibbles(q0.z, mid.data[xv0 + 4u], mid.data[xv0 + 5u])
+                     + dot_u32_nibbles(q0.w, mid.data[xv0 + 6u], mid.data[xv0 + 7u]);
+            total = fma(s0, sc0, total);
+
+            uint xv1 = ((slot + 1u) * 128u) + kt_mine * 8u;
+            float s1 = dot_u32_nibbles(q1.x, mid.data[xv1 + 0u], mid.data[xv1 + 1u])
+                     + dot_u32_nibbles(q1.y, mid.data[xv1 + 2u], mid.data[xv1 + 3u])
+                     + dot_u32_nibbles(q1.z, mid.data[xv1 + 4u], mid.data[xv1 + 5u])
+                     + dot_u32_nibbles(q1.w, mid.data[xv1 + 6u], mid.data[xv1 + 7u]);
+            total = fma(s1, sc1, total);
+        }
+        // Shared expert (slot 8)
+        {
+            float w_sh = ew.data[8u];
+            uint qi = (n_tile * 16u + kt_mine) * 16u + row_in_tile;
+            uvec4 q = dq_sh.data[qi];
+            float sc = float(ds_sh.data[qi]) * w_sh;
+            uint xv = (8u * 128u) + kt_mine * 8u;
             float s = dot_u32_nibbles(q.x, mid.data[xv + 0u], mid.data[xv + 1u])
                     + dot_u32_nibbles(q.y, mid.data[xv + 2u], mid.data[xv + 3u])
                     + dot_u32_nibbles(q.z, mid.data[xv + 4u], mid.data[xv + 5u])
                     + dot_u32_nibbles(q.w, mid.data[xv + 6u], mid.data[xv + 7u]);
-            acc = fma(s, sc, acc);
+            total = fma(s, sc, total);
         }
-        total = fma(acc, weight, total);
+    } else {
+        for (uint slot = 0u; slot < 9u; slot++) {
+            bool is_shared = (slot == 8u);
+            uint eid = is_shared ? 0u : eids.data[slot];
+            float weight = ew.data[slot];
+
+            QuantsBuf dq = is_shared ? dq_sh : dq_exp;
+            ScalesBuf ds = is_shared ? ds_sh : ds_exp;
+            uint base_tile = (eid * num_n_tiles + n_tile) * num_k_tiles;
+            uint mid_base_v4 = (slot * pc.k) >> 2;
+
+            float acc = 0.0;
+            for (uint kt = kt_mine; kt < num_k_tiles; kt += 16u) {
+                uint q_idx = (base_tile + kt) * 16u + row_in_tile;
+                uvec4 q = dq.data[q_idx];
+                float sc = float(ds.data[q_idx]);
+                uint xv = mid_base_v4 + kt * 8u;
+                float s = dot_u32_nibbles(q.x, mid.data[xv + 0u], mid.data[xv + 1u])
+                        + dot_u32_nibbles(q.y, mid.data[xv + 2u], mid.data[xv + 3u])
+                        + dot_u32_nibbles(q.z, mid.data[xv + 4u], mid.data[xv + 5u])
+                        + dot_u32_nibbles(q.w, mid.data[xv + 6u], mid.data[xv + 7u]);
+                acc = fma(s, sc, acc);
+            }
+            total = fma(acc, weight, total);
+        }
     }
 
     total += subgroupShuffleXor(total, 16u);

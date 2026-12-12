@@ -38,20 +38,14 @@ shared uint  smem_eid;
 shared float smem_g[8][16];
 shared float smem_u[8][16];
 
+const f16vec2 C_NIB_BIAS = f16vec2(-1032.0hf);
+
 float dot_u32_nibbles(uint word, vec4 x0, vec4 x1) {
-    vec4 w0 = vec4(
-        float(int((word)       & 0xFu) - 8),
-        float(int((word >> 4)  & 0xFu) - 8),
-        float(int((word >> 8)  & 0xFu) - 8),
-        float(int((word >> 12) & 0xFu) - 8)
-    );
-    vec4 w1 = vec4(
-        float(int((word >> 16) & 0xFu) - 8),
-        float(int((word >> 20) & 0xFu) - 8),
-        float(int((word >> 24) & 0xFu) - 8),
-        float(int((word >> 28) & 0xFu) - 8)
-    );
-    return dot(w0, x0) + dot(w1, x1);
+    f16vec2 p0 = unpackFloat2x16((word          & 0x000F000Fu) | 0x64006400u) + C_NIB_BIAS;
+    f16vec2 p1 = unpackFloat2x16(((word >> 4u)  & 0x000F000Fu) | 0x64006400u) + C_NIB_BIAS;
+    f16vec2 p2 = unpackFloat2x16(((word >> 8u)  & 0x000F000Fu) | 0x64006400u) + C_NIB_BIAS;
+    f16vec2 p3 = unpackFloat2x16(((word >> 12u) & 0x000F000Fu) | 0x64006400u) + C_NIB_BIAS;
+    return dot(vec4(p0, p1), x0) + dot(vec4(p2, p3), x1);
 }
 
 void main() {

@@ -110,36 +110,40 @@ pub fn repack_ggml_to_q8_t16x32(
         .par_chunks_mut(q_group_bytes)
         .zip(out_scales.par_chunks_mut(s_group_elems))
         .enumerate()
-        .try_for_each(|(global_nt, (qg, sg))| -> Result<()> {
-            let slice_idx = global_nt / num_n_tiles;
-            let nt = global_nt % num_n_tiles;
-            let mut row_f32 = vec![0.0f32; k];
-            for r in 0..TILE_N {
-                let row = nt * TILE_N + r;
-                if row < n {
-                    let src_row_idx = slice_idx * n + row;
-                    let src_off = src_row_idx * row_src_bytes;
-                    dequantize_row_to_f32(ty, &src_bytes[src_off..src_off + row_src_bytes], &mut row_f32)?;
-                } else {
-                    row_f32.fill(0.0);
-                }
-                for kt in 0..num_k_tiles {
-                    let src = &row_f32[kt * TILE_K..(kt + 1) * TILE_K];
-                    let mut amax = 0.0f32;
-                    for &v in src {
-                        amax = amax.max(v.abs());
+        .try_for_each_init(
+            || (vec![0.0f32; k], vec![0u8; q_group_bytes], vec![0u16; s_group_elems]),
+            |(row_f32, qg_tmp, sg_tmp), (global_nt, (qg, sg))| -> Result<()> {
+                let slice_idx = global_nt / num_n_tiles;
+                let nt = global_nt % num_n_tiles;
+                for r in 0..TILE_N {
+                    let row = nt * TILE_N + r;
+                    if row < n {
+                        let src_row_idx = slice_idx * n + row;
+                        let src_off = src_row_idx * row_src_bytes;
+                        dequantize_row_to_f32(ty, &src_bytes[src_off..src_off + row_src_bytes], row_f32)?;
+                    } else {
+                        row_f32.fill(0.0);
                     }
-                    let scale = if amax > 0.0 { amax / 127.0 } else { 0.0 };
-                    let scale_f16 = f16::from_f32(scale);
-                    let scale_eff = scale_f16.to_f32();
-                    let inv_scale = if scale_eff > 0.0 { 1.0 / scale_eff } else { 0.0 };
-                    sg[kt * TILE_N + r] = scale_f16.to_bits();
-                    let dst = &mut qg[kt * TILE_QUANTS_BYTES + r * 32..kt * TILE_QUANTS_BYTES + (r + 1) * 32];
-                    for i in 0..32 {
-                        dst[i] = ((src[i] * inv_scale).round().clamp(-127.0, 127.0) as i8) as u8;
+                    for kt in 0..num_k_tiles {
+                        let src = &row_f32[kt * TILE_K..(kt + 1) * TILE_K];
+                        let mut amax = 0.0f32;
+                        for &v in src {
+                            amax = amax.max(v.abs());
+                        }
+                        let scale = if amax > 0.0 { amax / 127.0 } else { 0.0 };
+                        let scale_f16 = f16::from_f32(scale);
+                        let scale_eff = scale_f16.to_f32();
+                        let inv_scale = if scale_eff > 0.0 { 1.0 / scale_eff } else { 0.0 };
+                        sg_tmp[kt * TILE_N + r] = scale_f16.to_bits();
+                        let dst = &mut qg_tmp[kt * TILE_QUANTS_BYTES + r * 32..kt * TILE_QUANTS_BYTES + (r + 1) * 32];
+                        for i in 0..32 {
+                            dst[i] = ((src[i] * inv_scale).round().clamp(-127.0, 127.0) as i8) as u8;
+                        }
                     }
                 }
-            }
-            Ok(())
-        })
+                qg.copy_from_slice(qg_tmp);
+                sg.copy_from_slice(sg_tmp);
+                Ok(())
+            },
+        )
 }
