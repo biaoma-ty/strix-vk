@@ -136,9 +136,9 @@ struct ChatCompletionReq {
     model: Option<String>,
     messages: Vec<ApiChatMessage>,
     #[serde(default)]
-    max_tokens: Option<usize>,
+    max_tokens: Option<i64>,
     #[serde(default)]
-    max_completion_tokens: Option<usize>,
+    max_completion_tokens: Option<i64>,
     #[serde(default)]
     temperature: Option<f32>,
     #[serde(default)]
@@ -169,7 +169,7 @@ struct CompletionReq {
     model: Option<String>,
     prompt: Value,
     #[serde(default)]
-    max_tokens: Option<usize>,
+    max_tokens: Option<i64>,
     #[serde(default)]
     temperature: Option<f32>,
     #[serde(default)]
@@ -556,8 +556,9 @@ fn handle_client(
             let max_tokens = req
                 .max_completion_tokens
                 .or(req.max_tokens)
-                .unwrap_or(512)
-                .max(1);
+                .and_then(|v| if v > 0 { Some(v as usize) } else { None })
+                .unwrap_or(meta.max_ctx)
+                .clamp(1, meta.max_ctx);
             let params = SamplingParams {
                 max_tokens,
                 temperature: req.temperature.unwrap_or(0.0),
@@ -905,8 +906,13 @@ fn handle_client(
                     .to_string(),
                 other => other.to_string(),
             };
+            let max_tokens = req
+                .max_tokens
+                .and_then(|v| if v > 0 { Some(v as usize) } else { None })
+                .unwrap_or(meta.max_ctx)
+                .clamp(1, meta.max_ctx);
             let params = SamplingParams {
-                max_tokens: req.max_tokens.unwrap_or(128).max(1),
+                max_tokens,
                 temperature: req.temperature.unwrap_or(0.0),
                 top_k: req.top_k.unwrap_or(40),
                 top_p: req.top_p.unwrap_or(0.95),

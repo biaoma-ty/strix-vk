@@ -28,6 +28,11 @@ const MOE_SPEC_M_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/spv/moe_
 const DN_PRE_FUSED_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/spv/deltanet_pre_fused.spv"));
 const DN_STEP_FUSED_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/spv/deltanet_step_fused.spv"));
 const DN_SPEC_M_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/spv/deltanet_spec_m.spv"));
+const DN_PRE_BATCH_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/spv/deltanet_pre_batch.spv"));
+const DN_STEP_BATCH_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/spv/deltanet_step_batch.spv"));
+const DN_SPEC_BATCH_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/spv/deltanet_spec_batch.spv"));
+const QSA_BATCH_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/spv/qsa_batch.spv"));
+const HC_BATCH_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/spv/hc_batch.spv"));
 const SPEC_OPS_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/spv/spec_ops.spv"));
 const ARGMAX_BATCH_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/spv/argmax_batch.spv"));
 
@@ -93,6 +98,21 @@ struct DnSpecMPc { s_src: u64, s_dst: u64, conv: u64, qkvz: u64, norm: u64, out:
 
 #[repr(C)] #[derive(Copy, Clone, Pod, Zeroable)]
 struct SpecOpsPc { a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, meta: u64, mode: u32, m: u32, pos0: u32, aux0: u32, aux1: u32, eps: f32, freq: f32, _p: u32 }
+
+#[repr(C)] #[derive(Copy, Clone, Pod, Zeroable)]
+struct DnPreBatchPc { qkvz: u64, cw: u64, hist: u64, out: u64, dtb: u64, ssma: u64, gout: u64, slots: u64, conv_opt: u64, eps: f32, _p: u32 }
+
+#[repr(C)] #[derive(Copy, Clone, Pod, Zeroable)]
+struct DnStepBatchPc { st: u64, conv: u64, gate: u64, qkvz: u64, norm: u64, out: u64, slots: u64, pos: u64, mode: u32, salt: u32, eps: f32, _p: u32 }
+
+#[repr(C)] #[derive(Copy, Clone, Pod, Zeroable)]
+struct DnSpecBatchPc { st: u64, st_opt: u64, conv: u64, gate: u64, qkvz: u64, norm: u64, out: u64, slots: u64, pos: u64, mode: u32, salt: u32, eps: f32, _p: u32 }
+
+#[repr(C)] #[derive(Copy, Clone, Pod, Zeroable)]
+struct QsaBatchPc { qkv: u64, qn: u64, kn: u64, qout: u64, gate: u64, kc: u64, vc: u64, bt: u64, slots: u64, pos: u64, mode: u32, mp: u32, eps: f32, freq: f32 }
+
+#[repr(C)] #[derive(Copy, Clone, Pod, Zeroable)]
+struct HcBatchPc { a: u64, b: u64, c: u64, d: u64, e: u64, mode: u32, n: u32, eps: f32, _p: u32 }
 
 #[inline] fn sigmoid(x: f32) -> f32 { 1.0 / (1.0 + (-x).exp()) }
 #[inline] fn silu(x: f32) -> f32 { x * sigmoid(x) }
@@ -961,7 +981,11 @@ fn verify_qsa_prefill_wmma(ctx: &VkContext, alloc: &UmaAllocator, prof: &GpuProf
     let mut rng = Rng::new(0x5555_6666);
     let p_fa2 = ComputePipeline::from_spv_bytes(ctx, QSA_PREFILL_WMMA_SPV, std::mem::size_of::<QsaPrefillWmmaPc>() as u32, Some(32))?;
 
-    for &(start_pos, t_len) in &[(0usize, 37usize), (23usize, 41usize)] {
+    for &(start_pos, t_len, kv_int8) in &[
+        (0usize, 37usize, false),
+        (23usize, 41usize, false),
+        (19usize, 35usize, true),
+    ] {
         let total_len = start_pos + t_len;
         let num_pages = (total_len + 15) / 16;
         let max_pages = num_pages + 4;
@@ -972,25 +996,47 @@ fn verify_qsa_prefill_wmma(ctx: &VkContext, alloc: &UmaAllocator, prof: &GpuProf
         let mut bt_b = alloc.alloc_host_cached(ctx, (max_pages * 4) as u64)?;
         bt_b.as_slice_mut::<u32>()[..num_pages].copy_from_slice(&phys_map);
 
-        let kv_elems = max_pages * 16 * 2 * 256;
-        let mut kc_b = alloc.alloc_host_cached(ctx, (kv_elems * 2) as u64)?;
-        let mut vc_b = alloc.alloc_host_cached(ctx, (kv_elems * 2) as u64)?;
+        let page_bytes = if kv_int8 { 8320usize } else { 16384usize };
+        let mut kc_b = alloc.alloc_host_cached(ctx, (max_pages * page_bytes) as u64)?;
+        let mut vc_b = alloc.alloc_host_cached(ctx, (max_pages * page_bytes) as u64)?;
+        kc_b.as_bytes_mut().fill(0);
+        vc_b.as_bytes_mut().fill(0);
         let mut k_ref = vec![0.0f32; total_len * 2 * 256];
         let mut v_ref = vec![0.0f32; total_len * 2 * 256];
         for pos in 0..total_len {
             let phys = phys_map[pos / 16] as usize;
             let off_p = pos % 16;
             for hk in 0..2 {
-                for d in 0..256 {
-                    // Include larger K values at later positions so online softmax triggers corr != 1.0 rescale!
-                    let scale = if pos > 16 { 1.4 } else { 0.4 };
-                    let kf = f16::from_f32(rng.next_f32_signed() * scale);
-                    let vf = f16::from_f32(rng.next_f32_signed() * 0.6);
-                    let p_idx = ((phys * 16 + off_p) * 2 + hk) * 256 + d;
-                    kc_b.as_slice_mut::<u16>()[p_idx] = kf.to_bits();
-                    vc_b.as_slice_mut::<u16>()[p_idx] = vf.to_bits();
-                    k_ref[(pos * 2 + hk) * 256 + d] = kf.to_f32();
-                    v_ref[(pos * 2 + hk) * 256 + d] = vf.to_f32();
+                let scale = if pos > 16 { 1.4 } else { 0.4 };
+                let kv: Vec<f32> = (0..256).map(|_| rng.next_f32_signed() * scale).collect();
+                let vv: Vec<f32> = (0..256).map(|_| rng.next_f32_signed() * 0.6).collect();
+                if kv_int8 {
+                    let kamax = kv.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+                    let vamax = vv.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+                    let kinv = if kamax > 1e-12 { 1.0 / kamax } else { 0.0 };
+                    let vinv = if vamax > 1e-12 { 1.0 / vamax } else { 0.0 };
+                    let d_base = phys * 8320 + (off_p * 2 + hk) * 256;
+                    let s_off = phys * 8320 + 8192 + (off_p * 2 + hk) * 4;
+                    kc_b.as_bytes_mut()[s_off..s_off + 4].copy_from_slice(&kamax.to_le_bytes());
+                    vc_b.as_bytes_mut()[s_off..s_off + 4].copy_from_slice(&vamax.to_le_bytes());
+                    for d in 0..256 {
+                        let qk = (kv[d] * kinv * 127.0).round().clamp(-127.0, 127.0) as i8;
+                        let qv = (vv[d] * vinv * 127.0).round().clamp(-127.0, 127.0) as i8;
+                        kc_b.as_bytes_mut()[d_base + d] = qk as u8;
+                        vc_b.as_bytes_mut()[d_base + d] = qv as u8;
+                        k_ref[(pos * 2 + hk) * 256 + d] = (qk as f32 / 127.0) * kamax;
+                        v_ref[(pos * 2 + hk) * 256 + d] = (qv as f32 / 127.0) * vamax;
+                    }
+                } else {
+                    for d in 0..256 {
+                        let kf = f16::from_f32(kv[d]);
+                        let vf = f16::from_f32(vv[d]);
+                        let p_idx = ((phys * 16 + off_p) * 2 + hk) * 256 + d;
+                        kc_b.as_slice_mut::<u16>()[p_idx] = kf.to_bits();
+                        vc_b.as_slice_mut::<u16>()[p_idx] = vf.to_bits();
+                        k_ref[(pos * 2 + hk) * 256 + d] = kf.to_f32();
+                        v_ref[(pos * 2 + hk) * 256 + d] = vf.to_f32();
+                    }
                 }
             }
         }
@@ -1004,11 +1050,12 @@ fn verify_qsa_prefill_wmma(ctx: &VkContext, alloc: &UmaAllocator, prof: &GpuProf
         prof.record_and_run_timed(ctx, |dev, cb| unsafe {
             let pc = QsaPrefillWmmaPc {
                 q_in: qb.bda, kc: kc_b.bda, vc: vc_b.bda, gate: gb.bda, out: ob.bda, bt: bt_b.bda,
-                slot: 0, start_pos: start_pos as u32, t: t_len as u32, max_pages: max_pages as u32,
+                slot: 0, start_pos: start_pos as u32, t: t_len as u32,
+                max_pages: (max_pages as u32) | ((kv_int8 as u32) << 31),
             };
             dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, p_fa2.pipeline);
             dev.cmd_push_constants(cb, p_fa2.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&pc));
-            dev.cmd_dispatch(cb, 8, ((t_len + 15) / 16) as u32, 1);
+            dev.cmd_dispatch(cb, 16, ((t_len + 15) / 16) as u32, 1);
         })?;
 
         // Exact CPU FP32 causal GQA reference across ALL tokens, heads, dims
@@ -1041,7 +1088,8 @@ fn verify_qsa_prefill_wmma(ctx: &VkContext, alloc: &UmaAllocator, prof: &GpuProf
         }
         let out_gpu: Vec<f32> = ob.as_slice::<u16>().iter().map(|&u| f16::from_bits(u).to_f32()).collect();
         let (ef, cf) = max_err(&out_ref, &out_gpu);
-        check(&format!("qsa_prefill_wmma FA2 (start={start_pos}, T={t_len})"),
+        let kv_lbl = if kv_int8 { "INT8" } else { "FP16" };
+        check(&format!("qsa_prefill_wmma FA2 ({kv_lbl}, start={start_pos}, T={t_len})"),
               ef < 3e-3 && cf > 0.99999,
               &format!("max_err={ef:.2e} cos={cf:.6}"))?;
 
@@ -1561,6 +1609,425 @@ fn verify_bit_exact_path_a_vs_spec(ctx: &VkContext, alloc: &UmaAllocator, prof: 
     Ok(())
 }
 
+/// 8. Phase 4C + Max+ 395 Fused Kernels:
+///    - Path B Batched M=2 `deltanet_spec_batch` vs 2x `deltanet_step_batch` (0B BIT-EXACT for BF16-SR & INT8-SR!)
+///    - Path B `qsa_batch` INT8 KV + FP16 `qsa_qkv`/`gate`
+///    - Path A `spec_ops` Mode 9/10 INT8 KV + 1-Submit Modes 12/13/14/15 (GPU Accept, Q8_32 Emb, Cond Copy)
+///    - Path B `hc_batch` Mode 5 (`blk.40` MTP Pre)
+fn verify_phase4c_fused_kernels(ctx: &VkContext, alloc: &UmaAllocator, prof: &GpuProfiler) -> Result<()> {
+    let mut rng = Rng::new(0x8888_9999);
+    let eps = 1e-6f32;
+    let freq_base = 10_000_000.0f32;
+
+    // 8A. BIT-EXACT Path B Batched M=2 Speculative DeltaNet (deltanet_pre_batch + deltanet_spec_batch)
+    //     vs 2 sequential M=1 (deltanet_pre_batch + deltanet_step_batch) across B=2 sequences, BF16-SR & INT8-SR!
+    let n_seq = 2usize;
+    let salt = 11u32.wrapping_mul(0x9E37_79B9);
+    let qkvz_f16: Vec<u16> = (0..n_seq * 2 * 12352).map(|_| f16::from_f32(rng.next_f32_signed() * 0.5).to_bits()).collect();
+    let cw_f32: Vec<f32> = (0..8192 * 4).map(|_| rng.next_f32_signed() * 0.25).collect();
+    let dtb_f32: Vec<f32> = (0..32).map(|_| rng.next_f32_signed() * 0.4).collect();
+    let ssma_f32: Vec<f32> = (0..32).map(|_| -0.1 - 0.2 * rng.next_f32_signed().abs()).collect();
+    let norm_f32: Vec<f32> = (0..128).map(|_| 0.8 + 0.4 * rng.next_f32_signed().abs()).collect();
+    let init_conv: Vec<u32> = (0..n_seq * 8192 * 2).map(|i| {
+        let a = f16::from_f32(rng.next_f32_signed() * 0.3).to_bits() as u32;
+        let b = if i % 2 == 0 { f16::from_f32(rng.next_f32_signed() * 0.3).to_bits() as u32 } else { 0 };
+        a | (b << 16)
+    }).collect();
+
+    let mut qkvz_b = alloc.alloc_host_cached(ctx, (qkvz_f16.len() * 2) as u64)?;
+    qkvz_b.as_slice_mut::<u16>().copy_from_slice(&qkvz_f16);
+    let mut cw_b = alloc.alloc_host_cached(ctx, (cw_f32.len() * 4) as u64)?;
+    cw_b.as_slice_mut::<f32>().copy_from_slice(&cw_f32);
+    let mut dtb_b = alloc.alloc_host_cached(ctx, 32 * 4)?;
+    dtb_b.as_slice_mut::<f32>()[..32].copy_from_slice(&dtb_f32);
+    let mut ssma_b = alloc.alloc_host_cached(ctx, 32 * 4)?;
+    ssma_b.as_slice_mut::<f32>()[..32].copy_from_slice(&ssma_f32);
+    let mut norm_b = alloc.alloc_host_cached(ctx, 128 * 4)?;
+    norm_b.as_slice_mut::<f32>()[..128].copy_from_slice(&norm_f32);
+
+    let p_pre = ComputePipeline::from_spv_bytes(ctx, DN_PRE_BATCH_SPV, std::mem::size_of::<DnPreBatchPc>() as u32, Some(32))?;
+    for &(dn_mode, label) in &[(3u32, "BF16-SR"), (4u32, "INT8-SR")] {
+        let stride = if dn_mode == 4 { 540_672usize } else { 1_048_576usize };
+        let mut init_st = vec![0u8; n_seq * stride];
+        if dn_mode == 3 {
+            let u16s: &mut [u16] = bytemuck::cast_slice_mut(&mut init_st);
+            for v in u16s { *v = ((rng.next_f32_signed() * 0.25).to_bits() >> 16) as u16; }
+        } else {
+            for s in 0..n_seq {
+                let sl = &mut init_st[s * stride..(s + 1) * stride];
+                for b in &mut sl[..524_288] { *b = (rng.next_u32() & 0x7F) as u8; }
+                let sc: &mut [f32] = bytemuck::cast_slice_mut(&mut sl[524_288..]);
+                for v in sc { *v = 0.002 + 0.003 * rng.next_f32_signed().abs(); }
+            }
+        }
+
+        let mut st_ref = alloc.alloc_host_cached(ctx, (n_seq * stride) as u64)?;
+        st_ref.as_bytes_mut().copy_from_slice(&init_st);
+        let mut st_spec = alloc.alloc_host_cached(ctx, (n_seq * stride) as u64)?;
+        st_spec.as_bytes_mut().copy_from_slice(&init_st);
+        let st_opt = alloc.alloc_host_cached(ctx, (n_seq * stride) as u64)?;
+
+        let mut hist_ref = alloc.alloc_host_cached(ctx, (n_seq * 8192 * 8) as u64)?;
+        hist_ref.as_slice_mut::<u32>().copy_from_slice(&init_conv);
+        let mut hist_spec = alloc.alloc_host_cached(ctx, (n_seq * 8192 * 8) as u64)?;
+        hist_spec.as_slice_mut::<u32>().copy_from_slice(&init_conv);
+        let hist_opt = alloc.alloc_host_cached(ctx, (n_seq * 8192 * 8) as u64)?;
+
+        let co_b = alloc.alloc_zero_copy(ctx, (n_seq * 2 * 8192 * 4) as u64)?;
+        let gt_b = alloc.alloc_zero_copy(ctx, (n_seq * 2 * 64 * 4) as u64)?;
+        let out_ref_b = alloc.alloc_host_cached(ctx, (n_seq * 2 * 4096 * 2) as u64)?;
+        let out_spec_b = alloc.alloc_host_cached(ctx, (n_seq * 2 * 4096 * 2) as u64)?;
+        let mut slots_b = alloc.alloc_host_cached(ctx, (n_seq * 2 * 4) as u64)?;
+        let mut pos_b = alloc.alloc_host_cached(ctx, (n_seq * 2 * 4) as u64)?;
+
+        // Reorder qkvz for step-by-step M=1 reference: step0=[seq0_t0, seq1_t0], step1=[seq0_t1, seq1_t1]
+        let mut qkvz_s0 = alloc.alloc_host_cached(ctx, (n_seq * 12352 * 2) as u64)?;
+        let mut qkvz_s1 = alloc.alloc_host_cached(ctx, (n_seq * 12352 * 2) as u64)?;
+        for s in 0..n_seq {
+            qkvz_s0.as_slice_mut::<u16>()[s * 12352..(s + 1) * 12352]
+                .copy_from_slice(&qkvz_f16[(s * 2) * 12352..(s * 2 + 1) * 12352]);
+            qkvz_s1.as_slice_mut::<u16>()[s * 12352..(s + 1) * 12352]
+                .copy_from_slice(&qkvz_f16[(s * 2 + 1) * 12352..(s * 2 + 2) * 12352]);
+        }
+
+        let p_step = ComputePipeline::from_spv_with_spec(ctx, DN_STEP_BATCH_SPV, std::mem::size_of::<DnStepBatchPc>() as u32, Some(32), Some(dn_mode))?;
+        let p_spec = ComputePipeline::from_spv_with_spec(ctx, DN_SPEC_BATCH_SPV, std::mem::size_of::<DnSpecBatchPc>() as u32, Some(32), Some(dn_mode))?;
+
+        let pos0 = [13u32, 27u32];
+        // Reference: 2 sequential M=1 steps
+        let mut ref_st1 = vec![0u8; n_seq * stride];
+        let mut ref_cv1 = vec![0u8; n_seq * 8192 * 8];
+        let mut ref_out0 = vec![0u16; n_seq * 4096];
+        for step in 0..2usize {
+            slots_b.as_slice_mut::<u32>()[0] = 0;
+            slots_b.as_slice_mut::<u32>()[1] = 1;
+            pos_b.as_slice_mut::<u32>()[0] = pos0[0] + step as u32;
+            pos_b.as_slice_mut::<u32>()[1] = pos0[1] + step as u32;
+            let qbda = if step == 0 { qkvz_s0.bda } else { qkvz_s1.bda };
+            prof.record_and_run_timed(ctx, |dev, cb| unsafe {
+                let pp = DnPreBatchPc { qkvz: qbda, cw: cw_b.bda, hist: hist_ref.bda, out: co_b.bda, dtb: dtb_b.bda, ssma: ssma_b.bda, gout: gt_b.bda, slots: slots_b.bda, conv_opt: 0, eps, _p: 0 };
+                dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, p_pre.pipeline);
+                dev.cmd_push_constants(cb, p_pre.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&pp));
+                dev.cmd_dispatch(cb, 64, n_seq as u32, 1);
+                GpuProfiler::insert_compute_barrier(dev, cb);
+
+                let ps = DnStepBatchPc { st: st_ref.bda, conv: co_b.bda, gate: gt_b.bda, qkvz: qbda, norm: norm_b.bda, out: out_ref_b.bda, slots: slots_b.bda, pos: pos_b.bda, mode: dn_mode, salt, eps, _p: 0 };
+                dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, p_step.pipeline);
+                dev.cmd_push_constants(cb, p_step.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&ps));
+                dev.cmd_dispatch(cb, 32, n_seq as u32, 1);
+            })?;
+            if step == 0 {
+                ref_st1.copy_from_slice(st_ref.as_bytes());
+                ref_cv1.copy_from_slice(hist_ref.as_bytes());
+                ref_out0.copy_from_slice(&out_ref_b.as_slice::<u16>()[..n_seq * 4096]);
+            }
+        }
+        let ref_out1: Vec<u16> = out_ref_b.as_slice::<u16>()[..n_seq * 4096].to_vec();
+
+        // Batched M=2 Speculative in ONE pass!
+        slots_b.as_slice_mut::<u32>()[..4].copy_from_slice(&[0, 0, 1, 1]);
+        pos_b.as_slice_mut::<u32>()[..4].copy_from_slice(&[pos0[0], pos0[0] + 1, pos0[1], pos0[1] + 1]);
+        prof.record_and_run_timed(ctx, |dev, cb| unsafe {
+            let pp = DnPreBatchPc { qkvz: qkvz_b.bda, cw: cw_b.bda, hist: hist_spec.bda, out: co_b.bda, dtb: dtb_b.bda, ssma: ssma_b.bda, gout: gt_b.bda, slots: slots_b.bda, conv_opt: hist_opt.bda, eps, _p: 0 };
+            dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, p_pre.pipeline);
+            dev.cmd_push_constants(cb, p_pre.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&pp));
+            dev.cmd_dispatch(cb, 64, n_seq as u32, 1);
+            GpuProfiler::insert_compute_barrier(dev, cb);
+
+            let ps = DnSpecBatchPc { st: st_spec.bda, st_opt: st_opt.bda, conv: co_b.bda, gate: gt_b.bda, qkvz: qkvz_b.bda, norm: norm_b.bda, out: out_spec_b.bda, slots: slots_b.bda, pos: pos_b.bda, mode: dn_mode, salt, eps, _p: 0 };
+            dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, p_spec.pipeline);
+            dev.cmd_push_constants(cb, p_spec.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&ps));
+            dev.cmd_dispatch(cb, 32, n_seq as u32, 1);
+        })?;
+
+        let s1_diff = ref_st1.iter().zip(st_spec.as_bytes().iter()).filter(|(a, b)| a != b).count();
+        let s2_diff = st_ref.as_bytes().iter().zip(st_opt.as_bytes().iter()).filter(|(a, b)| a != b).count();
+        let c1_diff = ref_cv1.iter().zip(hist_spec.as_bytes().iter()).filter(|(a, b)| a != b).count();
+        let c2_diff = hist_ref.as_bytes().iter().zip(hist_opt.as_bytes().iter()).filter(|(a, b)| a != b).count();
+        let mut o_diff = 0usize;
+        let spec_out = out_spec_b.as_slice::<u16>();
+        for s in 0..n_seq {
+            o_diff += ref_out0[s * 4096..(s + 1) * 4096].iter().zip(spec_out[(s * 2) * 4096..(s * 2 + 1) * 4096].iter()).filter(|(a, b)| a != b).count();
+            o_diff += ref_out1[s * 4096..(s + 1) * 4096].iter().zip(spec_out[(s * 2 + 1) * 4096..(s * 2 + 2) * 4096].iter()).filter(|(a, b)| a != b).count();
+        }
+        check(&format!("BIT-EXACT Path B deltanet_spec_batch M=2 ({label})"),
+              s1_diff == 0 && s2_diff == 0 && c1_diff == 0 && c2_diff == 0 && o_diff == 0,
+              &format!("S1={s1_diff}B S2={s2_diff}B C1={c1_diff}B C2={c2_diff}B Out={o_diff}e"))?;
+
+        for b in [st_ref, st_spec, st_opt, hist_ref, hist_spec, hist_opt, co_b, gt_b, out_ref_b, out_spec_b, slots_b, pos_b, qkvz_s0, qkvz_s1] { b.destroy(&ctx.device); }
+        p_step.destroy(&ctx.device);
+        p_spec.destroy(&ctx.device);
+    }
+    for b in [qkvz_b, cw_b, dtb_b, ssma_b, norm_b] { b.destroy(&ctx.device); }
+    p_pre.destroy(&ctx.device);
+
+    // 8B. Path B qsa_batch (Mode 0 + Mode 1) with FP16 qsa_qkv + FP16 gate + INT8 KV!
+    {
+        let pos_t = 19usize;
+        let max_pages = 4usize;
+        let phys_map = [3u32, 1u32];
+        let mut bt_b = alloc.alloc_host_cached(ctx, (max_pages * 4) as u64)?;
+        bt_b.as_slice_mut::<u32>()[0] = phys_map[0];
+        bt_b.as_slice_mut::<u32>()[1] = phys_map[1];
+
+        let mut kc_b = alloc.alloc_host_cached(ctx, (max_pages * 8320) as u64)?; kc_b.as_bytes_mut().fill(0);
+        let mut vc_b = alloc.alloc_host_cached(ctx, (max_pages * 8320) as u64)?; vc_b.as_bytes_mut().fill(0);
+        let mut k_cpu = vec![0.0f32; (pos_t + 1) * 512];
+        let mut v_cpu = vec![0.0f32; (pos_t + 1) * 512];
+        for p in 0..pos_t {
+            let phys = phys_map[p / 16] as usize;
+            let off_p = p % 16;
+            for hk in 0..2 {
+                let kv: Vec<f32> = (0..256).map(|_| rng.next_f32_signed() * 0.7).collect();
+                let vv: Vec<f32> = (0..256).map(|_| rng.next_f32_signed() * 0.6).collect();
+                let km = kv.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+                let vm = vv.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+                let d_base = phys * 8320 + (off_p * 2 + hk) * 256;
+                let s_off = phys * 8320 + 8192 + (off_p * 2 + hk) * 4;
+                kc_b.as_bytes_mut()[s_off..s_off + 4].copy_from_slice(&km.to_le_bytes());
+                vc_b.as_bytes_mut()[s_off..s_off + 4].copy_from_slice(&vm.to_le_bytes());
+                for d in 0..256 {
+                    let qk = (kv[d] / km * 127.0).round().clamp(-127.0, 127.0) as i8;
+                    let qv = (vv[d] / vm * 127.0).round().clamp(-127.0, 127.0) as i8;
+                    kc_b.as_bytes_mut()[d_base + d] = qk as u8;
+                    vc_b.as_bytes_mut()[d_base + d] = qv as u8;
+                    k_cpu[(p * 2 + hk) * 256 + d] = (qk as f32 / 127.0) * km;
+                    v_cpu[(p * 2 + hk) * 256 + d] = (qv as f32 / 127.0) * vm;
+                }
+            }
+        }
+        let qkv_f16: Vec<u16> = (0..9216).map(|_| f16::from_f32(rng.next_f32_signed() * 0.5).to_bits()).collect();
+        let qkv_f32: Vec<f32> = qkv_f16.iter().map(|&u| f16::from_bits(u).to_f32()).collect();
+        let qn: Vec<f32> = (0..256).map(|_| 0.8 + 0.3 * rng.next_f32_signed().abs()).collect();
+        let kn: Vec<f32> = (0..256).map(|_| 0.8 + 0.3 * rng.next_f32_signed().abs()).collect();
+        let mut qkv_b = alloc.alloc_host_cached(ctx, 9216 * 2)?; qkv_b.as_slice_mut::<u16>().copy_from_slice(&qkv_f16);
+        let mut qn_b = alloc.alloc_host_cached(ctx, 256 * 4)?; qn_b.as_slice_mut::<f32>().copy_from_slice(&qn);
+        let mut kn_b = alloc.alloc_host_cached(ctx, 256 * 4)?; kn_b.as_slice_mut::<f32>().copy_from_slice(&kn);
+        let qout_b = alloc.alloc_zero_copy(ctx, 4096 * 4)?;
+        let gate_b = alloc.alloc_zero_copy(ctx, 4096 * 2)?;
+        let out_b = alloc.alloc_host_cached(ctx, 4096 * 2)?;
+        let mut sl_b = alloc.alloc_host_cached(ctx, 4)?; sl_b.as_slice_mut::<u32>()[0] = 0;
+        let mut ps_b = alloc.alloc_host_cached(ctx, 4)?; ps_b.as_slice_mut::<u32>()[0] = pos_t as u32;
+
+        let p_qsa = ComputePipeline::from_spv_bytes(ctx, QSA_BATCH_SPV, std::mem::size_of::<QsaBatchPc>() as u32, Some(32))?;
+        let packed_mp = (max_pages as u32) | (1u32 << 31);
+        prof.record_and_run_timed(ctx, |dev, cb| unsafe {
+            let p0 = QsaBatchPc { qkv: qkv_b.bda, qn: qn_b.bda, kn: kn_b.bda, qout: qout_b.bda, gate: gate_b.bda, kc: kc_b.bda, vc: vc_b.bda, bt: bt_b.bda, slots: sl_b.bda, pos: ps_b.bda, mode: 0, mp: packed_mp, eps, freq: freq_base };
+            dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, p_qsa.pipeline);
+            dev.cmd_push_constants(cb, p_qsa.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&p0));
+            dev.cmd_dispatch(cb, 18, 1, 1);
+            GpuProfiler::insert_compute_barrier(dev, cb);
+
+            let p1 = QsaBatchPc { qkv: qout_b.bda, qn: kc_b.bda, kn: vc_b.bda, qout: gate_b.bda, gate: out_b.bda, kc: 0, vc: 0, bt: bt_b.bda, slots: sl_b.bda, pos: ps_b.bda, mode: 1, mp: packed_mp, eps, freq: freq_base };
+            dev.cmd_push_constants(cb, p_qsa.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&p1));
+            dev.cmd_dispatch(cb, 16, 1, 1);
+        })?;
+
+        // CPU reference (including INT8 quantization of pos_t K/V)
+        for hk in 0..2 {
+            let src = &qkv_f32[8192 + hk * 256..8192 + (hk + 1) * 256];
+            let inv = 1.0 / (src.iter().map(|v| v * v).sum::<f32>() / 256.0 + eps).sqrt();
+            let mut y: Vec<f32> = (0..256).map(|d| src[d] * inv * kn[d]).collect();
+            for l in 0..32 {
+                let th = (pos_t as f32) * freq_base.powf(-((2 * l) as f32) / 64.0);
+                let (a, b) = (y[l], y[l + 32]);
+                y[l] = a * th.cos() - b * th.sin();
+                y[l + 32] = a * th.sin() + b * th.cos();
+            }
+            let km = y.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+            let vv = &qkv_f32[8704 + hk * 256..8704 + (hk + 1) * 256];
+            let vm = vv.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+            for d in 0..256 {
+                let qk = (y[d] / km * 127.0).round().clamp(-127.0, 127.0) as i8;
+                let qv = (vv[d] / vm * 127.0).round().clamp(-127.0, 127.0) as i8;
+                k_cpu[(pos_t * 2 + hk) * 256 + d] = (qk as f32 / 127.0) * km;
+                v_cpu[(pos_t * 2 + hk) * 256 + d] = (qv as f32 / 127.0) * vm;
+            }
+        }
+        let mut out_ref = vec![0.0f32; 4096];
+        for hq in 0..16 {
+            let src = &qkv_f32[hq * 512..hq * 512 + 256];
+            let gate = &qkv_f32[hq * 512 + 256..(hq + 1) * 512];
+            let inv = 1.0 / (src.iter().map(|v| v * v).sum::<f32>() / 256.0 + eps).sqrt();
+            let mut y: Vec<f32> = (0..256).map(|d| src[d] * inv * qn[d]).collect();
+            for l in 0..32 {
+                let th = (pos_t as f32) * freq_base.powf(-((2 * l) as f32) / 64.0);
+                let (a, b) = (y[l], y[l + 32]);
+                y[l] = a * th.cos() - b * th.sin();
+                y[l + 32] = a * th.sin() + b * th.cos();
+            }
+            let hkv = hq >> 3;
+            let mut sc = vec![0.0f32; pos_t + 1];
+            let mut smax = f32::NEG_INFINITY;
+            for p in 0..=pos_t {
+                let kh = &k_cpu[(p * 2 + hkv) * 256..(p * 2 + hkv + 1) * 256];
+                let s = y.iter().zip(kh.iter()).map(|(a, b)| a * b).sum::<f32>() * 0.0625;
+                sc[p] = s; smax = smax.max(s);
+            }
+            let mut ssum = 0.0f32;
+            for s in &mut sc { *s = (*s - smax).exp(); ssum += *s; }
+            for d in 0..256 {
+                let mut acc = 0.0f32;
+                for p in 0..=pos_t { acc += sc[p] * v_cpu[(p * 2 + hkv) * 256 + d]; }
+                out_ref[hq * 256 + d] = (acc / ssum) * sigmoid(gate[d]);
+            }
+        }
+        let out_gpu: Vec<f32> = out_b.as_slice::<u16>().iter().map(|&u| f16::from_bits(u).to_f32()).collect();
+        let (eqb, cqb) = max_err(&out_ref, &out_gpu);
+        check("qsa_batch (FP16 qkv/gate + INT8 KV + fast exp2)", eqb < 2e-3 && cqb > 0.99999,
+              &format!("max_err={eqb:.2e} cos={cqb:.6}"))?;
+        for b in [bt_b, kc_b, vc_b, qkv_b, qn_b, kn_b, qout_b, gate_b, out_b, sl_b, ps_b] { b.destroy(&ctx.device); }
+        p_qsa.destroy(&ctx.device);
+    }
+
+    // 8C. spec_ops Mode 9/10 INT8 KV + 1-Submit Modes 12/13/14/15 + hc_batch Mode 5!
+    {
+        // Test spec_ops Modes 12, 13, 14, 15 (both accept n_acc=2 and reject n_acc=1!)
+        let p_m12 = ComputePipeline::from_spv_with_specs(ctx, SPEC_OPS_SPV, std::mem::size_of::<SpecOpsPc>() as u32, Some(32), &[(0, 12), (1, 256)])?;
+        let p_m13 = ComputePipeline::from_spv_with_specs(ctx, SPEC_OPS_SPV, std::mem::size_of::<SpecOpsPc>() as u32, Some(32), &[(0, 13), (1, 256)])?;
+        let p_m14 = ComputePipeline::from_spv_with_specs(ctx, SPEC_OPS_SPV, std::mem::size_of::<SpecOpsPc>() as u32, Some(32), &[(0, 14), (1, 256)])?;
+        let p_m15 = ComputePipeline::from_spv_with_specs(ctx, SPEC_OPS_SPV, std::mem::size_of::<SpecOpsPc>() as u32, Some(32), &[(0, 15), (1, 256)])?;
+
+        let vocab_t = 16usize;
+        let mut eq_b = alloc.alloc_host_cached(ctx, (vocab_t * 2048) as u64)?;
+        let mut es_b = alloc.alloc_host_cached(ctx, (vocab_t * 64 * 2) as u64)?;
+        for r in 0..vocab_t {
+            for b in 0..64 {
+                es_b.as_slice_mut::<u16>()[r * 64 + b] = f16::from_f32(0.01 + 0.005 * (b as f32)).to_bits();
+                for j in 0..32 {
+                    eq_b.as_bytes_mut()[r * 2048 + b * 32 + j] = (((r * 7 + b * 3 + j) as i32 % 200) - 100) as i8 as u8;
+                }
+            }
+        }
+        let mut out_ids = alloc.alloc_host_cached(ctx, 16)?;
+        let mut meta_b = alloc.alloc_host_cached(ctx, 64)?;
+        let emb_out = alloc.alloc_host_cached(ctx, 2 * 2048 * 4)?;
+        let mut copy_src = alloc.alloc_host_cached(ctx, 4096)?;
+        for (i, w) in copy_src.as_slice_mut::<u32>().iter_mut().enumerate() { *w = 0xCAFE_0000 + i as u32; }
+        let mut copy_dst = alloc.alloc_host_cached(ctx, 4096)?;
+        let mut res_hc = alloc.alloc_host_cached(ctx, 2 * 8192 * 4)?;
+        for i in 0..8192 {
+            res_hc.as_slice_mut::<f32>()[i] = 1.0 + i as f32 * 0.001;
+            res_hc.as_slice_mut::<f32>()[8192 + i] = -2.0 - i as f32 * 0.001;
+        }
+        let mtp_h = alloc.alloc_host_cached(ctx, 8192 * 4)?;
+
+        // Case 1: Full Accept (p0 == d1 == 5, p1 == 9 -> n_acc=2, run_mtp=1, Mode 14 copies, Mode 15 selects row 1!)
+        out_ids.as_slice_mut::<u32>()[0] = 5;
+        out_ids.as_slice_mut::<u32>()[1] = 9;
+        meta_b.as_slice_mut::<u32>()[..5].copy_from_slice(&[10, 5, 1, 2, 3]);
+        copy_dst.as_bytes_mut().fill(0);
+        prof.record_and_run_timed(ctx, |dev, cb| unsafe {
+            let p12 = SpecOpsPc { a: out_ids.bda, b: 0, c: 0, d: 0, e: 0, f: 0, g: 0, meta: meta_b.bda, mode: 12, m: 2, pos0: 0, aux0: 0, aux1: 0, eps, freq: 0.0, _p: 0 };
+            dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, p_m12.pipeline);
+            dev.cmd_push_constants(cb, p_m12.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&p12));
+            dev.cmd_dispatch(cb, 1, 1, 1);
+            GpuProfiler::insert_compute_barrier(dev, cb);
+
+            let p13 = SpecOpsPc { a: eq_b.bda, b: es_b.bda, c: emb_out.bda, d: 0, e: 0, f: 0, g: 0, meta: meta_b.bda, mode: 13, m: 2, pos0: 0, aux0: 0, aux1: 0, eps, freq: 0.0, _p: 0 };
+            dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, p_m13.pipeline);
+            dev.cmd_push_constants(cb, p_m13.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&p13));
+            dev.cmd_dispatch(cb, 8, 2, 1);
+
+            let p14 = SpecOpsPc { a: copy_src.bda, b: copy_dst.bda, c: 0, d: 0, e: 0, f: 0, g: 0, meta: meta_b.bda, mode: 14, m: 2, pos0: 0, aux0: 4096 / 16, aux1: 0, eps, freq: 0.0, _p: 0 };
+            dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, p_m14.pipeline);
+            dev.cmd_push_constants(cb, p_m14.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&p14));
+            dev.cmd_dispatch(cb, 512, 1, 1);
+
+            let p15 = SpecOpsPc { a: res_hc.bda, b: mtp_h.bda, c: 0, d: 0, e: 0, f: 0, g: 0, meta: meta_b.bda, mode: 15, m: 2, pos0: 0, aux0: 0, aux1: 0, eps, freq: 0.0, _p: 0 };
+            dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, p_m15.pipeline);
+            dev.cmd_push_constants(cb, p_m15.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&p15));
+            dev.cmd_dispatch(cb, 32, 1, 1);
+        })?;
+        let m_acc = &meta_b.as_slice::<u32>()[5..9];
+        let mut emb_ref = vec![0.0f32; 2 * 2048];
+        for (slot, &tid) in [5usize, 9usize].iter().enumerate() {
+            for d in 0..2048 {
+                let sc = f16::from_bits(es_b.as_slice::<u16>()[tid * 64 + (d >> 5)]).to_f32();
+                let q = eq_b.as_bytes()[tid * 2048 + d] as i8 as f32;
+                emb_ref[slot * 2048 + d] = q * sc;
+            }
+        }
+        let (ee, _) = max_err(&emb_ref, emb_out.as_slice::<f32>());
+        let acc_ok = m_acc == [2, 5, 9, 1]
+            && copy_dst.as_bytes() == copy_src.as_bytes()
+            && mtp_h.as_slice::<f32>() == &res_hc.as_slice::<f32>()[8192..16384]
+            && ee < 1e-6;
+
+        // Case 2: Reject (p0 = 7 != d1 = 5 -> n_acc=1, run_mtp=1, Mode 14 skips copy, Mode 15 selects row 0!)
+        out_ids.as_slice_mut::<u32>()[0] = 7;
+        out_ids.as_slice_mut::<u32>()[1] = 11;
+        copy_dst.as_bytes_mut().fill(0);
+        prof.record_and_run_timed(ctx, |dev, cb| unsafe {
+            let p12 = SpecOpsPc { a: out_ids.bda, b: 0, c: 0, d: 0, e: 0, f: 0, g: 0, meta: meta_b.bda, mode: 12, m: 2, pos0: 0, aux0: 0, aux1: 0, eps, freq: 0.0, _p: 0 };
+            dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, p_m12.pipeline);
+            dev.cmd_push_constants(cb, p_m12.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&p12));
+            dev.cmd_dispatch(cb, 1, 1, 1);
+            GpuProfiler::insert_compute_barrier(dev, cb);
+
+            let p14 = SpecOpsPc { a: copy_src.bda, b: copy_dst.bda, c: 0, d: 0, e: 0, f: 0, g: 0, meta: meta_b.bda, mode: 14, m: 2, pos0: 0, aux0: 4096 / 16, aux1: 0, eps, freq: 0.0, _p: 0 };
+            dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, p_m14.pipeline);
+            dev.cmd_push_constants(cb, p_m14.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&p14));
+            dev.cmd_dispatch(cb, 512, 1, 1);
+
+            let p15 = SpecOpsPc { a: res_hc.bda, b: mtp_h.bda, c: 0, d: 0, e: 0, f: 0, g: 0, meta: meta_b.bda, mode: 15, m: 2, pos0: 0, aux0: 0, aux1: 0, eps, freq: 0.0, _p: 0 };
+            dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, p_m15.pipeline);
+            dev.cmd_push_constants(cb, p_m15.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&p15));
+            dev.cmd_dispatch(cb, 32, 1, 1);
+        })?;
+        let m_rej = &meta_b.as_slice::<u32>()[5..9];
+        let rej_ok = m_rej == [1, 7, 11, 1]
+            && copy_dst.as_bytes().iter().all(|&b| b == 0)
+            && mtp_h.as_slice::<f32>() == &res_hc.as_slice::<f32>()[0..8192];
+
+        check("spec_ops Modes 12/13/14/15 (1-Submit GPU Accept+Q8Emb+Copy)", acc_ok && rej_ok,
+              &format!("acc_ok={acc_ok} rej_ok={rej_ok} emb_err={ee:.2e}"))?;
+
+        for b in [eq_b, es_b, out_ids, meta_b, emb_out, copy_src, copy_dst, res_hc, mtp_h] { b.destroy(&ctx.device); }
+        for p in [p_m12, p_m13, p_m14, p_m15] { p.destroy(&ctx.device); }
+
+        // Test hc_batch Mode 5 (blk.40 MTP Pre -> eh_in_f16)
+        let b_m5 = 3usize;
+        let emb5: Vec<f32> = (0..b_m5 * 2048).map(|_| rng.next_f32_signed()).collect();
+        let h5: Vec<f32> = (0..b_m5 * 8192).map(|_| rng.next_f32_signed()).collect();
+        let ew5: Vec<f32> = (0..2048).map(|_| 0.7 + 0.5 * rng.next_f32_signed().abs()).collect();
+        let hw5: Vec<f32> = (0..8192).map(|_| 0.7 + 0.5 * rng.next_f32_signed().abs()).collect();
+        let mut eb = alloc.alloc_host_cached(ctx, (emb5.len() * 4) as u64)?; eb.as_slice_mut::<f32>().copy_from_slice(&emb5);
+        let mut hb = alloc.alloc_host_cached(ctx, (h5.len() * 4) as u64)?; hb.as_slice_mut::<f32>().copy_from_slice(&h5);
+        let mut ewb = alloc.alloc_host_cached(ctx, (ew5.len() * 4) as u64)?; ewb.as_slice_mut::<f32>().copy_from_slice(&ew5);
+        let mut hwb = alloc.alloc_host_cached(ctx, (hw5.len() * 4) as u64)?; hwb.as_slice_mut::<f32>().copy_from_slice(&hw5);
+        let ob = alloc.alloc_host_cached(ctx, (b_m5 * 4 * 4096 * 2) as u64)?;
+        let p_hcb = ComputePipeline::from_spv_bytes(ctx, HC_BATCH_SPV, std::mem::size_of::<HcBatchPc>() as u32, Some(32))?;
+        prof.record_and_run_timed(ctx, |dev, cb| unsafe {
+            let p5 = HcBatchPc { a: eb.bda, b: hb.bda, c: ewb.bda, d: hwb.bda, e: ob.bda, mode: 5, n: 2048, eps, _p: 0 };
+            dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, p_hcb.pipeline);
+            dev.cmd_push_constants(cb, p_hcb.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&p5));
+            dev.cmd_dispatch(cb, 4, b_m5 as u32, 1);
+        })?;
+        let mut ref5 = vec![0.0f32; b_m5 * 4 * 4096];
+        for t in 0..b_m5 {
+            let es = &emb5[t * 2048..(t + 1) * 2048];
+            let inve = 1.0 / (es.iter().map(|v| v * v).sum::<f32>() / 2048.0 + eps).sqrt();
+            for c in 0..4 {
+                let hs = &h5[t * 8192 + c * 2048..t * 8192 + (c + 1) * 2048];
+                let invh = 1.0 / (hs.iter().map(|v| v * v).sum::<f32>() / 2048.0 + eps).sqrt();
+                let base = (t * 4 + c) * 4096;
+                for d in 0..2048 {
+                    ref5[base + d] = es[d] * inve * ew5[d];
+                    ref5[base + 2048 + d] = hs[d] * invh * hw5[c * 2048 + d];
+                }
+            }
+        }
+        let gpu5: Vec<f32> = ob.as_slice::<u16>().iter().map(|&u| f16::from_bits(u).to_f32()).collect();
+        let (e5, c5) = max_err(&ref5, &gpu5);
+        check("hc_batch Mode 5 (blk.40 MTP Pre -> eh_in_f16)", e5 < 3e-3 && c5 > 0.99999,
+              &format!("max_err={e5:.2e} cos={c5:.6}"))?;
+        for b in [eb, hb, ewb, hwb, ob] { b.destroy(&ctx.device); }
+        p_hcb.destroy(&ctx.device);
+    }
+    Ok(())
+}
+
 pub fn run(ctx: &VkContext, alloc: &UmaAllocator, prof: &GpuProfiler) -> Result<()> {
     println!("\n================================================================================");
     println!("  strix-vk Live GPU Numerical Verification Suite (All Optimized Kernels)");
@@ -1572,6 +2039,7 @@ pub fn run(ctx: &VkContext, alloc: &UmaAllocator, prof: &GpuProfiler) -> Result<
     verify_qsa_prefill_wmma(ctx, alloc, prof)?;
     verify_spec_gemv_hc_moe(ctx, alloc, prof)?;
     verify_bit_exact_path_a_vs_spec(ctx, alloc, prof)?;
+    verify_phase4c_fused_kernels(ctx, alloc, prof)?;
     println!("================================================================================");
     println!("  ALL KERNEL VERIFICATION CHECKS PASSED 100%!");
     println!("================================================================================\n");

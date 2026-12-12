@@ -16,6 +16,7 @@ layout(constant_id = 0) const uint MODE_SPEC = 0u;
 layout(buffer_reference, std430, buffer_reference_align = 4)  buffer F32Buf   { float data[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer Vec4Buf  { vec4 data[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer Uvec4Buf { uvec4 data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8)  buffer Uvec2Buf { uvec2 data[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4)  readonly buffer U32Buf { uint data[]; };
 
 layout(push_constant) uniform PushConstants {
@@ -101,18 +102,38 @@ void main() {
             qout.data[h * 64u + lane * 2u + 0u] = y0;
             qout.data[h * 64u + lane * 2u + 1u] = y1;
         } else {
-            uint kv_u4 = (pos * 2u + h) * 32u + lane;
-            Uvec4Buf(pc.k_cache_bda).data[kv_u4] = uvec4(
-                packHalf2x16(y0.xy), packHalf2x16(y0.zw),
-                packHalf2x16(y1.xy), packHalf2x16(y1.zw)
-            );
             uint v_v4_base = 2176u + h * 64u;
             vec4 v0 = src_v4.data[v_v4_base + lane * 2u + 0u];
             vec4 v1 = src_v4.data[v_v4_base + lane * 2u + 1u];
-            Uvec4Buf(pc.v_cache_bda).data[kv_u4] = uvec4(
-                packHalf2x16(v0.xy), packHalf2x16(v0.zw),
-                packHalf2x16(v1.xy), packHalf2x16(v1.zw)
-            );
+            if (pc._pad != 0u) {
+                // Symmetric per-head-token INT8 KV cache (8,320 B / 16-tok page = 49.2% smaller!)
+                uint lp  = pos >> 4;
+                uint off = pos & 15u;
+                uint d_u2 = lp * 1040u + (off * 2u + h) * 32u + lane;
+                uint s_f32 = lp * 2080u + 2048u + off * 2u + h;
+
+                vec4 ak = max(abs(y0), abs(y1));
+                float kamax = subgroupMax(max(max(ak.x, ak.y), max(ak.z, ak.w)));
+                float kinv = (kamax > 1e-12) ? (1.0 / kamax) : 0.0;
+                Uvec2Buf(pc.k_cache_bda).data[d_u2] = uvec2(packSnorm4x8(y0 * kinv), packSnorm4x8(y1 * kinv));
+                if (lane == 0u) F32Buf(pc.k_cache_bda).data[s_f32] = kamax;
+
+                vec4 av = max(abs(v0), abs(v1));
+                float vamax = subgroupMax(max(max(av.x, av.y), max(av.z, av.w)));
+                float vinv = (vamax > 1e-12) ? (1.0 / vamax) : 0.0;
+                Uvec2Buf(pc.v_cache_bda).data[d_u2] = uvec2(packSnorm4x8(v0 * vinv), packSnorm4x8(v1 * vinv));
+                if (lane == 0u) F32Buf(pc.v_cache_bda).data[s_f32] = vamax;
+            } else {
+                uint kv_u4 = (pos * 2u + h) * 32u + lane;
+                Uvec4Buf(pc.k_cache_bda).data[kv_u4] = uvec4(
+                    packHalf2x16(y0.xy), packHalf2x16(y0.zw),
+                    packHalf2x16(y1.xy), packHalf2x16(y1.zw)
+                );
+                Uvec4Buf(pc.v_cache_bda).data[kv_u4] = uvec4(
+                    packHalf2x16(v0.xy), packHalf2x16(v0.zw),
+                    packHalf2x16(v1.xy), packHalf2x16(v1.zw)
+                );
+            }
         }
     } else {
         uint h_q  = gl_WorkGroupID.x;
@@ -134,24 +155,52 @@ void main() {
         const float kq_scale_log2 = 0.0625 * 1.4426950408889634;
 
         uint seq_len = pos + 1u;
-        for (uint t = sg; t < seq_len; t += 8u) {
-            uint kv_u4 = (t * 2u + h_kv) * 32u + lane;
-            uvec4 kr = kc.data[kv_u4];
-            uvec4 vr = vc.data[kv_u4]; // Overlap V fetch with QK dot + reduction + exp2!
-            vec4 k0 = vec4(unpackHalf2x16(kr.x), unpackHalf2x16(kr.y));
-            vec4 k1 = vec4(unpackHalf2x16(kr.z), unpackHalf2x16(kr.w));
+        if (pc._pad != 0u) {
+            Uvec2Buf kc2 = Uvec2Buf(pc.q_norm_bda);
+            F32Buf   ksb = F32Buf(pc.q_norm_bda);
+            Uvec2Buf vc2 = Uvec2Buf(pc.k_norm_bda);
+            F32Buf   vsb = F32Buf(pc.k_norm_bda);
+            for (uint t = sg; t < seq_len; t += 8u) {
+                uint lp    = t >> 4;
+                uint off   = t & 15u;
+                uint d_u2  = lp * 1040u + (off * 2u + h_kv) * 32u + lane;
+                uint s_f32 = lp * 2080u + 2048u + off * 2u + h_kv;
+                uvec2 kr = kc2.data[d_u2];
+                float ks = ksb.data[s_f32];
+                uvec2 vr = vc2.data[d_u2]; // Overlap V fetch with QK dot + reduction + exp2!
+                float vs = vsb.data[s_f32];
 
-            float score = subgroupAdd(dot(q0, k0) + dot(q1, k1)) * kq_scale_log2;
-            float new_max = max(max_s, score);
-            float corr = exp2(max_s - new_max);
-            float p = exp2(score - new_max);
-            sum_e = sum_e * corr + p;
+                float score = subgroupAdd(dot(q0, unpackSnorm4x8(kr.x)) + dot(q1, unpackSnorm4x8(kr.y))) * (ks * kq_scale_log2);
+                float new_max = max(max_s, score);
+                float corr = exp2(max_s - new_max);
+                float p = exp2(score - new_max);
+                sum_e = sum_e * corr + p;
 
-            vec4 v0 = vec4(unpackHalf2x16(vr.x), unpackHalf2x16(vr.y));
-            vec4 v1 = vec4(unpackHalf2x16(vr.z), unpackHalf2x16(vr.w));
-            acc0 = acc0 * corr + p * v0;
-            acc1 = acc1 * corr + p * v1;
-            max_s = new_max;
+                float pv = p * vs;
+                acc0 = fma(vec4(pv), unpackSnorm4x8(vr.x), acc0 * corr);
+                acc1 = fma(vec4(pv), unpackSnorm4x8(vr.y), acc1 * corr);
+                max_s = new_max;
+            }
+        } else {
+            for (uint t = sg; t < seq_len; t += 8u) {
+                uint kv_u4 = (t * 2u + h_kv) * 32u + lane;
+                uvec4 kr = kc.data[kv_u4];
+                uvec4 vr = vc.data[kv_u4]; // Overlap V fetch with QK dot + reduction + exp2!
+                vec4 k0 = vec4(unpackHalf2x16(kr.x), unpackHalf2x16(kr.y));
+                vec4 k1 = vec4(unpackHalf2x16(kr.z), unpackHalf2x16(kr.w));
+
+                float score = subgroupAdd(dot(q0, k0) + dot(q1, k1)) * kq_scale_log2;
+                float new_max = max(max_s, score);
+                float corr = exp2(max_s - new_max);
+                float p = exp2(score - new_max);
+                sum_e = sum_e * corr + p;
+
+                vec4 v0 = vec4(unpackHalf2x16(vr.x), unpackHalf2x16(vr.y));
+                vec4 v1 = vec4(unpackHalf2x16(vr.z), unpackHalf2x16(vr.w));
+                acc0 = fma(vec4(p), v0, acc0 * corr);
+                acc1 = fma(vec4(p), v1, acc1 * corr);
+                max_s = new_max;
+            }
         }
 
         if (seq_len == 1u) {

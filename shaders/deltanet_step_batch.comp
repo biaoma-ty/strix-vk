@@ -42,8 +42,8 @@ layout(push_constant) uniform PushConstants {
 shared float smem_o[128];
 shared float smem_ss[4];
 
-uint init_rng(uint seed) {
-    uint x = seed;
+uint fast_seed_row(uint seed_base, uint j) {
+    uint x = seed_base ^ (j * 257u);
     x ^= x >> 16u;
     x *= 0x7FEB352Du;
     x ^= x >> 15u;
@@ -196,7 +196,7 @@ void main() {
         NtStateF32Buf   s_sc = NtStateF32Buf(slot_bda + 524288ul);
         uint head_off = head * (128u * 16u);
         uint sc_base  = head * 128u;
-        uint rng = init_rng(((step_seed ^ pc.layer_salt) * 2654435761u) ^ (head * 4099u) ^ (tid * 131u) ^ (slot * 17u));
+        uint seed_base = ((step_seed ^ pc.layer_salt) * 2654435761u) ^ (head * 4099u) ^ (lane16 * 131u);
 
         // 4-row decoupled read-then-write (8 rows/Wave32 per iter -> 1 KiB contiguous R, then 1 KiB W!)
         for (uint r = 0u; r < 32u; r += 8u) {
@@ -236,6 +236,7 @@ void main() {
                 float rmax = reduce_max_half16(max(max(max(al.x, al.y), max(al.z, al.w)), max(max(ah.x, ah.y), max(ah.z, ah.w))));
                 nsc0 = rmax * (1.0 / 127.0);
                 float inv = (rmax > 1e-30) ? (127.0 / rmax) : 0.0;
+                uint rng = fast_seed_row(seed_base, j0);
                 p0 = uvec2(pack_i8x4_sr(sl, inv, rng), pack_i8x4_sr(sh, inv, rng));
             }
             {
@@ -248,6 +249,7 @@ void main() {
                 float rmax = reduce_max_half16(max(max(max(al.x, al.y), max(al.z, al.w)), max(max(ah.x, ah.y), max(ah.z, ah.w))));
                 nsc1 = rmax * (1.0 / 127.0);
                 float inv = (rmax > 1e-30) ? (127.0 / rmax) : 0.0;
+                uint rng = fast_seed_row(seed_base, j1);
                 p1 = uvec2(pack_i8x4_sr(sl, inv, rng), pack_i8x4_sr(sh, inv, rng));
             }
             {
@@ -260,6 +262,7 @@ void main() {
                 float rmax = reduce_max_half16(max(max(max(al.x, al.y), max(al.z, al.w)), max(max(ah.x, ah.y), max(ah.z, ah.w))));
                 nsc2 = rmax * (1.0 / 127.0);
                 float inv = (rmax > 1e-30) ? (127.0 / rmax) : 0.0;
+                uint rng = fast_seed_row(seed_base, j2);
                 p2 = uvec2(pack_i8x4_sr(sl, inv, rng), pack_i8x4_sr(sh, inv, rng));
             }
             {
@@ -272,6 +275,7 @@ void main() {
                 float rmax = reduce_max_half16(max(max(max(al.x, al.y), max(al.z, al.w)), max(max(ah.x, ah.y), max(ah.z, ah.w))));
                 nsc3 = rmax * (1.0 / 127.0);
                 float inv = (rmax > 1e-30) ? (127.0 / rmax) : 0.0;
+                uint rng = fast_seed_row(seed_base, j3);
                 p3 = uvec2(pack_i8x4_sr(sl, inv, rng), pack_i8x4_sr(sh, inv, rng));
             }
 
@@ -300,7 +304,7 @@ void main() {
 
         NtStateUvec4Buf s_16 = NtStateUvec4Buf(pc.state_bda + uint64_t(slot) * 1048576ul);
         uint head_off = head * (128u * 16u);
-        uint rng = init_rng(((step_seed ^ pc.layer_salt) * 2654435761u) ^ (head * 4099u) ^ (tid * 131u) ^ (slot * 17u));
+        uint seed_base = ((step_seed ^ pc.layer_salt) * 2654435761u) ^ (head * 4099u) ^ (lane16 * 131u);
 
         // 4-row decoupled Read-Then-Write bursts (2 KiB R -> Compute -> 2 KiB W!)
         for (uint r = 0u; r < 32u; r += 8u) {
@@ -334,7 +338,7 @@ void main() {
                 if (lane16 == 0u) smem_o[j0] = o;
                 if (DN_MODE_SPEC == 1u)      p0 = uvec4(packHalf2x16(sl.xy), packHalf2x16(sl.zw), packHalf2x16(sh.xy), packHalf2x16(sh.zw));
                 else if (DN_MODE_SPEC == 2u) p0 = uvec4(pack_bf16_rtn_x4(sl), pack_bf16_rtn_x4(sh));
-                else                         p0 = uvec4(pack_bf16_sr_x4(sl, rng), pack_bf16_sr_x4(sh, rng));
+                else                         { uint rng = fast_seed_row(seed_base, j0); p0 = uvec4(pack_bf16_sr_x4(sl, rng), pack_bf16_sr_x4(sh, rng)); }
             }
             {
                 vec4 sl = (DN_MODE_SPEC == 1u) ? vec4(unpackHalf2x16(raw1.x), unpackHalf2x16(raw1.y)) * alpha : unpack_bf16_x4(raw1.xy) * alpha;
@@ -345,7 +349,7 @@ void main() {
                 if (lane16 == 0u) smem_o[j1] = o;
                 if (DN_MODE_SPEC == 1u)      p1 = uvec4(packHalf2x16(sl.xy), packHalf2x16(sl.zw), packHalf2x16(sh.xy), packHalf2x16(sh.zw));
                 else if (DN_MODE_SPEC == 2u) p1 = uvec4(pack_bf16_rtn_x4(sl), pack_bf16_rtn_x4(sh));
-                else                         p1 = uvec4(pack_bf16_sr_x4(sl, rng), pack_bf16_sr_x4(sh, rng));
+                else                         { uint rng = fast_seed_row(seed_base, j1); p1 = uvec4(pack_bf16_sr_x4(sl, rng), pack_bf16_sr_x4(sh, rng)); }
             }
             {
                 vec4 sl = (DN_MODE_SPEC == 1u) ? vec4(unpackHalf2x16(raw2.x), unpackHalf2x16(raw2.y)) * alpha : unpack_bf16_x4(raw2.xy) * alpha;
@@ -356,7 +360,7 @@ void main() {
                 if (lane16 == 0u) smem_o[j2] = o;
                 if (DN_MODE_SPEC == 1u)      p2 = uvec4(packHalf2x16(sl.xy), packHalf2x16(sl.zw), packHalf2x16(sh.xy), packHalf2x16(sh.zw));
                 else if (DN_MODE_SPEC == 2u) p2 = uvec4(pack_bf16_rtn_x4(sl), pack_bf16_rtn_x4(sh));
-                else                         p2 = uvec4(pack_bf16_sr_x4(sl, rng), pack_bf16_sr_x4(sh, rng));
+                else                         { uint rng = fast_seed_row(seed_base, j2); p2 = uvec4(pack_bf16_sr_x4(sl, rng), pack_bf16_sr_x4(sh, rng)); }
             }
             {
                 vec4 sl = (DN_MODE_SPEC == 1u) ? vec4(unpackHalf2x16(raw3.x), unpackHalf2x16(raw3.y)) * alpha : unpack_bf16_x4(raw3.xy) * alpha;
@@ -367,7 +371,7 @@ void main() {
                 if (lane16 == 0u) smem_o[j3] = o;
                 if (DN_MODE_SPEC == 1u)      p3 = uvec4(packHalf2x16(sl.xy), packHalf2x16(sl.zw), packHalf2x16(sh.xy), packHalf2x16(sh.zw));
                 else if (DN_MODE_SPEC == 2u) p3 = uvec4(pack_bf16_rtn_x4(sl), pack_bf16_rtn_x4(sh));
-                else                         p3 = uvec4(pack_bf16_sr_x4(sl, rng), pack_bf16_sr_x4(sh, rng));
+                else                         { uint rng = fast_seed_row(seed_base, j3); p3 = uvec4(pack_bf16_sr_x4(sl, rng), pack_bf16_sr_x4(sh, rng)); }
             }
 
             // 3. Batched Write Phase

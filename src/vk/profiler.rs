@@ -148,6 +148,23 @@ impl GpuProfiler {
         }
     }
 
+    pub fn insert_transfer_to_compute_barrier(dev: &ash::Device, cb: vk::CommandBuffer) {
+        let barrier = [vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)];
+        unsafe {
+            dev.cmd_pipeline_barrier(
+                cb,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                &barrier,
+                &[],
+                &[],
+            );
+        }
+    }
+
     pub fn destroy(self, device: &ash::Device) {
         unsafe {
             device.destroy_fence(self.fence, None);

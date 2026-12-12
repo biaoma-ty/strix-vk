@@ -10,9 +10,10 @@
 //   - Reads qkvz_ba directly as FP16 ([T, 12352] FP16)
 //   - Mode 2 supports FP32 / FP16 / BF16-RTN / BF16-SR / INT8-SR (mode=4, stride=540,672 B)
 //   mode 0 (dispatch 64, 1, 1): PLE dilated causal Conv1D across T tokens (hist kept in registers!)
-//   mode 1 (dispatch 64, 1, 1): DeltaNet causal Conv1D + SiLU + L2-Norm + Alpha/Beta across T tokens!
-//   mode 2 (dispatch 32, 4, 1): In-Register DeltaNet T-token State Roll (fallback for tiny T < 16)
+//   mode 1 (dispatch 64, ceil(T/32), 1): Tiled-32 Parallel DeltaNet causal Conv1D + SiLU + L2-Norm + Alpha/Beta!
+//   mode 2 (dispatch 32, 4, 1): In-Register DeltaNet T-token State Roll (fallback for T < 32)
 //   mode 3 (dispatch 32, T, 1): DeltaNet Gated RMSNorm * sigmoid(z) -> out_f16[T, 4096]!
+//   mode 4 (dispatch 64, 1, 1): Update DeltaNet Conv1D history from last 3 tokens of qkvz (zero race with mode 1!)
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer Vec4Buf  { vec4 data[]; };
@@ -166,11 +167,13 @@ void main() {
         hist.data[hbase + 3u] = h3; hist.data[hbase + 4u] = h4; hist.data[hbase + 5u] = h5;
         hist.data[hbase + 6u] = h6; hist.data[hbase + 7u] = h7; hist.data[hbase + 8u] = h8;
     } else if (pc.mode == 1u) {
-        // Parallel DeltaNet Causal Conv1D + SiLU + L2-Norm + Alpha/Beta: dispatch (64, T, 1) (read-only on hist!)
-        // Followed by mode 4 (dispatch 64, 1, 1) to commit the final 3-token conv history race-free!
-        uint head = gl_WorkGroupID.x;
-        uint t    = gl_WorkGroupID.y;
-        uint ch   = head * 128u + tid;
+        // Tiled-32 Parallel DeltaNet Causal Conv1D + SiLU + L2-Norm + Alpha/Beta: dispatch (64, ceil(T/32), 1)
+        // Saturates all 40 CUs (1,024+ WGs) while keeping (h0,h1,h2) hot in VGPRs -> 1.09x qkvz reads (4x less DRAM)!
+        uint head    = gl_WorkGroupID.x;
+        uint t_start = gl_WorkGroupID.y * 32u;
+        if (t_start >= pc.chunk_len) return;
+        uint t_end   = min(pc.chunk_len, t_start + 32u);
+        uint ch      = head * 128u + tid;
 
         F16Buf   qkvz = F16Buf(pc.a_bda);
         Vec4Buf  cw   = Vec4Buf(pc.b_bda);
@@ -178,46 +181,50 @@ void main() {
         F32Buf   outb = F32Buf(pc.d_bda);
 
         vec4 w = cw.data[ch];
-        float x0, x1, x2;
-        float x3 = float(qkvz.data[t * 12352u + ch]);
-        if (t < 3u) {
-            uvec2 hraw = hist.data[pc.slot_id * 8192u + ch];
+        float h0, h1, h2;
+        if (t_start >= 3u) {
+            h0 = float(qkvz.data[(t_start - 3u) * 12352u + ch]);
+            h1 = float(qkvz.data[(t_start - 2u) * 12352u + ch]);
+            h2 = float(qkvz.data[(t_start - 1u) * 12352u + ch]);
+        } else {
+            uint hidx = pc.slot_id * 8192u + ch;
+            uvec2 hraw = hist.data[hidx];
             vec2 h01 = unpackHalf2x16(hraw.x);
             vec2 h2p = unpackHalf2x16(hraw.y);
-            if (t == 0u) {
-                x0 = h01.x; x1 = h01.y; x2 = h2p.x;
-            } else if (t == 1u) {
-                x0 = h01.y; x1 = h2p.x; x2 = float(qkvz.data[0u * 12352u + ch]);
-            } else {
-                x0 = h2p.x; x1 = float(qkvz.data[0u * 12352u + ch]); x2 = float(qkvz.data[1u * 12352u + ch]);
-            }
-        } else {
-            x0 = float(qkvz.data[(t - 3u) * 12352u + ch]);
-            x1 = float(qkvz.data[(t - 2u) * 12352u + ch]);
-            x2 = float(qkvz.data[(t - 1u) * 12352u + ch]);
+            h0 = h01.x; h1 = h01.y; h2 = h2p.x;
         }
 
-        float y = silu(dot(w, vec4(x0, x1, x2, x3)));
-
-        if (head < 32u) {
-            float sg_ss = subgroupAdd(y * y);
-            if (lane == 0u) smem_ss[sg] = sg_ss;
-            barrier();
-            float inv_l2 = inversesqrt(smem_ss[0] + smem_ss[1] + smem_ss[2] + smem_ss[3] + pc.eps);
-            y *= inv_l2;
-        } else if (tid == 0u) {
+        float dt_b = 0.0, ssm_a_v = 0.0;
+        if (head >= 32u && tid == 0u) {
             uint h = head - 32u;
-            uint qkvz_base = t * 12352u;
-            float dt_b    = F32Buf(pc.e_bda).data[h];
-            float ssm_a_v = F32Buf(pc.f_bda).data[h];
-            float beta    = sigmoid(float(qkvz.data[qkvz_base + 12288u + h]));
-            float a_raw   = float(qkvz.data[qkvz_base + 12288u + 32u + h]);
-            float g_log   = softplus(a_raw + dt_b) * ssm_a_v;
-            F32Buf gout = F32Buf(pc.g_bda);
-            gout.data[t * 64u + h * 2u + 0u] = exp(g_log);
-            gout.data[t * 64u + h * 2u + 1u] = beta;
+            dt_b    = F32Buf(pc.e_bda).data[h];
+            ssm_a_v = F32Buf(pc.f_bda).data[h];
         }
-        outb.data[t * 8192u + ch] = y;
+
+        for (uint t = t_start; t < t_end; t++) {
+            uint qkvz_base = t * 12352u;
+            float x = float(qkvz.data[qkvz_base + ch]);
+            float y = silu(dot(w, vec4(h0, h1, h2, x)));
+            h0 = h1; h1 = h2; h2 = x;
+
+            if (head < 32u) {
+                float sg_ss = subgroupAdd(y * y);
+                if (lane == 0u) smem_ss[sg] = sg_ss;
+                barrier();
+                float inv_l2 = inversesqrt(smem_ss[0] + smem_ss[1] + smem_ss[2] + smem_ss[3] + pc.eps);
+                y *= inv_l2;
+                barrier();
+            } else if (tid == 0u) {
+                uint h = head - 32u;
+                float beta  = sigmoid(float(qkvz.data[qkvz_base + 12288u + h]));
+                float a_raw = float(qkvz.data[qkvz_base + 12288u + 32u + h]);
+                float g_log = softplus(a_raw + dt_b) * ssm_a_v;
+                F32Buf gout = F32Buf(pc.g_bda);
+                gout.data[t * 64u + h * 2u + 0u] = exp(g_log);
+                gout.data[t * 64u + h * 2u + 1u] = beta;
+            }
+            outb.data[t * 8192u + ch] = y;
+        }
     } else if (pc.mode == 4u) {
         // Race-free DeltaNet Conv1D history commit after parallel mode 1: dispatch (64, 1, 1)
         uint ch   = gl_WorkGroupID.x * 128u + tid;

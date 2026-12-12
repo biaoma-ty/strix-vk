@@ -35,7 +35,14 @@ Dual-Path Vulkan Compute LLM Inference Engine written in **Rust + `ash` + GLSL 4
     * `moe_spec_m.comp`: `SPEC_M`-specialized 1-load multi-token router, exact 256-expert deduplication, indirect Gate+Up+SwiGLU, and 2×-unrolled dual-burst fused Down+Combine.
   * **Path B GPU Gumbel-Max Temperature Sampling** (`q4_wmma_gemm.comp`, `q8_wmma_gemm.comp`): Per-request `(temperature, seed)` stochastic sampling fused directly inside the LM-head epilogue with zero extra VRAM or throughput loss.
 
-## Phase 4B Speculative Decoding & Path B Sampling Results (`bench-spec`)
+* **Phase 4C Full-Stack Optimizations (`--kv-cache int8`, Universal `blk.40` MTP, Static Fused CBs, FA2 WMMA Prefill, Path B Batched MTP)**:
+  * **Universal `blk.40` MTP**: Extends Native `blk.40` MTP seamlessly across **long prompts** (fused KV-only `blk.40` prefill inside Chunked Prefill at +2.4% overhead → **104.5–108.7 tok/s GPU / 103.0–107.0 tok/s Wall** on 429-tok prompts), **Prefix State Cache hits** (1-page CoW boundary fixup), and **stochastic sampling (`temperature > 0`)** via lossless Leviathan-Chen rejection sampling on `HOST_CACHED` UMA logits (**105.3–109.5 tok/s GPU / 99.1–102.5 tok/s Wall** at `T=0.7`).
+  * **Pre-Recorded Static Verify CBs & 1-Submit Fused MTP**: Pre-records 10 static Verify CBs (`M = 1..5`, greedy + full-logits) + 1 single-submit fused `Verify(2) + GPU Accept + GPU Q8_32 token_embd + Conditional Commit + blk.40 Draft` CB, cutting WDDM submit overhead so `GPU vs Wall` gap shrinks to **1.0–2.0 tok/s** (**110.4–119.4 tok/s Wall**).
+  * **Prefill Acceleration (`1,806.7 tok/s PP512`, `1,612–1,661 tok/s PP1024`)**: Register-pipelined `q4_wmma_gemm.comp` (`1.40×` faster DeltaNet QKVZ), Tiled-32 parallel DeltaNet Conv1D (`prefill_ops.comp`), 256-thread 8-Wave32 2-pass **Tiled WMMA FlashAttention-2 Prefill** (`qsa_prefill_wmma.comp`, **13.8 ms** at `ctx=1024`), and 128-thread register-pipelined MoE Grouped WMMA (`DEFAULT_PREFILL_CHUNK = 1024`).
+  * **Symmetric Per-Head-Token INT8 QSA KV Cache (`--kv-cache int8 | fp16`, default `int8`)**: Uniform `8,320 B` 16-token page layout (`packSnorm4x8` + F32 `amax` scales) across Path A, Path B, Speculative, and FlashAttention-2 Prefill — cuts KV UMA & attention bandwidth by **49.2%** with zero output degradation (`32/32` exact live `A->B->A` switch, `5/5` exact Prefix State Cache hit, enabling `32K` context in the same UMA as `16K` FP16).
+  * **Path B Batched Speculative MTP (`M = 2`, `deltanet_spec_batch.comp`)**: Multi-sequence speculative verification + single-pass batched `blk.40` MTP drafting (`B = 2..16`) reading DeltaNet states once per 2 tokens with zero-rollback `S_1` commit — lifts `B = 8` concurrent decode from **117.4 → 156.8 tok/s GPU** (**1.33× Wall**, `19.6 tok/s/seq`, `76.7%` acceptance) while keeping `blk.40` MTP KV synced across Path B ↔ Path A transitions.
+
+## Phase 4B/4C Speculative Decoding, Prefill & Batched MTP Results (`bench-spec`)
 
 Measured on AMD Ryzen AI Max+ 395 / Radeon 8060S (`Qwen4-35B-A3B`, `BF16-SR`, `--output-q4`, `--ple-ram`, `max_tokens = 96`, `Verify(M=2) = 15.21 ms`, `Verify(M=5) = 25.29 ms`):
 
@@ -117,11 +124,11 @@ cargo build --release
 # Point STRIX_MODEL to your local Qwen4-35B-A3B GGUF (or pass `--model <path>` on each command)
 $env:STRIX_MODEL = "path\to\qwen4-35b-a3b-q4_k_m.gguf"
 
-# Phase 4: Start OpenAI + TOKENET-Native Dual-Path HTTP/1.1 + SSE Server (Hybrid Speculative + Native Tool Calling)
-.\target\release\strix-vk.exe serve --host 127.0.0.1 --port 8080 --max-slots 64 --max-ctx 4096 --prefix-cache-slots 32 --speculative hybrid --mtp-draft 1 --deltanet bf16-sr --output-q4 --ple-ram
+# Phase 4: Start OpenAI + TOKENET-Native Dual-Path HTTP/1.1 + SSE Server (Hybrid Speculative + INT8 KV + Native Tool Calling)
+.\target\release\strix-vk.exe serve --host 127.0.0.1 --port 8080 --max-slots 8 --max-ctx 32768 --prefix-cache-slots 16 --speculative hybrid --mtp-draft 1 --kv-cache int8 --deltanet bf16-sr --output-q4 --ple-ram
 
-# Phase 4B: Speculative Decoding Suite (MTP k=1/2, Prompt Lookup, Neural-Gated Hybrid) + Path B Gumbel-Max Verification
-.\target\release\strix-vk.exe bench-spec --max-tokens 96 --deltanet bf16-sr --output-q4 --ple-ram
+# Phase 4B/4C: Speculative Decoding Suite + Stochastic T=0.7 + FA2 Prefill + Path B Batched MTP (B=8)
+.\target\release\strix-vk.exe bench-spec --max-tokens 96 --kv-cache int8 --deltanet bf16-sr --output-q4 --ple-ram
 
 # Phase 4A: Automated Auto-Switching, Hybrid Prefix State Cache & 1->64->1 Elasticity Suite
 .\target\release\strix-vk.exe verify-phase4 --burst-size 64 --deltanet bf16-rtn
@@ -155,3 +162,4 @@ $env:STRIX_MODEL = "path\to\qwen4-35b-a3b-q4_k_m.gguf"
 * **Phase 3 (Done)**: Paged DeltaNet + Paged QSA KV pool, Continuous Batching scheduler, 100% GPU MoE token sort + `vkCmdDispatchIndirect` Grouped WMMA, fused Tile-Argmax LM Head, and in-register Chunked Prefill hitting **1,000.3 tok/s GPU / 990.4 tok/s Wall** (`B=512`), **1,531 tok/s** (`PP512`), **1,401 tok/s** (`PP2048`), and **32/32 exact match** vs Path A.
 * **Phase 4A (Done)**: Dynamic Path A/B auto-dispatcher (`0.35 ms` GPU state sync, `32/32` exact live mid-gen switch), Hybrid Prefix State Cache (30L DeltaNet snapshots + zero-copy refcounted 10L Paged QSA KV blocks), 8-Wave32 FlashDecoding QSA (`84.8 tok/s` at `ctx=591`), `HOST_CACHED` UMA sampling (`81.1 tok/s` HTTP wall at `temp=0.7`), and OpenAI-compatible HTTP/1.1 + SSE server (`strix-vk serve`).
 * **Phase 4B (Done)**: Native `blk.40` Qwen4 MTP + Neural-Gated Prompt Lookup Hybrid speculative engine (`100.1–114.4 tok/s Wall` / `103.8–118.7 tok/s GPU`, **2.0×–2.3×** `llama.cpp` Vulkan) with fused single-CB commit+MTP, bit-exact DeltaNet rollback, and Path B GPU Gumbel-Max per-request temperature sampling.
+* **Phase 4C (Done)**: Universal `blk.40` MTP (long prompts + Prefix State Cache + `T > 0` Leviathan-Chen rejection sampling at **105–109 tok/s GPU**), 1-submit fused static Verify+Accept+Commit+MTP CB (**110–119 tok/s Wall**), 256-thread FA2 WMMA Prefill (**1,806.7 tok/s PP512**), symmetric **INT8 QSA KV Cache** (**-49.2%** KV UMA), and **Path B Batched MTP (`M=2`)** (**1.33×** at `B=8` concurrent agents).

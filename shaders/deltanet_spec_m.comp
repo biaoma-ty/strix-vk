@@ -25,7 +25,7 @@ layout(push_constant) uniform PushConstants {
     uint64_t qkvz_bda;     // [M, 12352] F32 (z at +8192)
     uint64_t ssm_norm_bda; // [128] F32
     uint64_t out_bda;      // [M, 4096] F32 (or 0 on commit_only!)
-    uint64_t meta_bda;     // Optional [pos0, ...] u32 for static Verify CBs (0 = use pc.pos0)
+    uint64_t meta_bda;     // optional SpecMeta[16] u32: [0]=pos0, [5]=n_acc (when out_bda==0 -> conditional partial!)
     uint m;                // 1..5
     uint pos0;
     uint dn_mode;          // Kept in PC for ABI compat; DN_MODE_SPEC drives compilation
@@ -125,13 +125,19 @@ void main() {
     uint sg      = gl_SubgroupID;         // 0..15 (8 V-rows per Wave32!)
     uint lane    = gl_SubgroupInvocationID;
     uint row_start = sg * 8u;
-    uint pos0    = (pc.meta_bda != 0ul) ? U32Buf(pc.meta_bda).data[0] : pc.pos0;
     const float q_scale = 0.08838834764831845;
 
     Vec4Buf qkbuf = Vec4Buf(pc.conv_out_bda);
     F32Buf  vbuf  = F32Buf(pc.conv_out_bda);
     F32Buf  gbuf  = F32Buf(pc.conv_out_bda + 40960ul * 4ul);
     bool write_o  = (pc.out_bda != 0ul);
+    uint eff_pos0 = (pc.meta_bda != 0ul) ? U32Buf(pc.meta_bda).data[0] : pc.pos0;
+    uint eff_m    = pc.m;
+    if (!write_o && pc.meta_bda != 0ul) {
+        uint n_acc = U32Buf(pc.meta_bda).data[5];
+        if (n_acc >= pc.m) return;
+        eff_m = n_acc;
+    }
 
     if (DN_MODE_SPEC == 0u) {
         Vec4Buf s_src = Vec4Buf(pc.s_src_bda);
@@ -140,7 +146,7 @@ void main() {
         vec4 s[8];
         for (uint r = 0u; r < 8u; r++) s[r] = s_src.data[head_off + (row_start + r) * 32u + lane];
 
-        for (uint t = 0u; t < pc.m; t++) {
+        for (uint t = 0u; t < eff_m; t++) {
             float alpha = gbuf.data[t * 64u + head * 2u + 0u];
             float beta  = gbuf.data[t * 64u + head * 2u + 1u];
             uint cv4 = t * 2048u;
@@ -201,7 +207,7 @@ void main() {
                 PK = uvec2(pack_i8x4_sr(sl, inv, rng), pack_i8x4_sr(sh, inv, rng)); \
             }
 
-        for (uint t = 0u; t < pc.m; t++) {
+        for (uint t = 0u; t < eff_m; t++) {
             float alpha = gbuf.data[t * 64u + head * 2u + 0u];
             float beta  = gbuf.data[t * 64u + head * 2u + 1u];
             uint cv4 = t * 2048u;
@@ -210,7 +216,7 @@ void main() {
             vec4 q_lo = qkbuf.data[qb + 0u]; vec4 q_hi = qkbuf.data[qb + 1u];
             vec4 k_lo = qkbuf.data[kb + 0u]; vec4 k_hi = qkbuf.data[kb + 1u];
             uint v_base = t * 8192u + 4096u + head * 128u;
-            uint step_seed = (pos0 + t) + 1u;
+            uint step_seed = (eff_pos0 + t) + 1u;
             uint seed_base = ((step_seed ^ pc.layer_salt) * 2654435761u) ^ (head * 4099u) ^ (lane16 * 131u);
 
             ROLL_ROW_I8(pk0, sc0, j0)
@@ -270,18 +276,18 @@ void main() {
                 } \
                 if (DN_MODE_SPEC == 1u) { \
                     PK = uvec4(packHalf2x16(SL.xy), packHalf2x16(SL.zw), packHalf2x16(SH.xy), packHalf2x16(SH.zw)); \
-                    if (t + 1u < pc.m) { SL = vec4(unpackHalf2x16(PK.x), unpackHalf2x16(PK.y)); SH = vec4(unpackHalf2x16(PK.z), unpackHalf2x16(PK.w)); } \
+                    if (t + 1u < eff_m) { SL = vec4(unpackHalf2x16(PK.x), unpackHalf2x16(PK.y)); SH = vec4(unpackHalf2x16(PK.z), unpackHalf2x16(PK.w)); } \
                 } else if (DN_MODE_SPEC == 2u) { \
                     PK = uvec4(pack_bf16_rtn_x4(SL), pack_bf16_rtn_x4(SH)); \
-                    if (t + 1u < pc.m) { SL = unpack_bf16_x4(PK.xy); SH = unpack_bf16_x4(PK.zw); } \
+                    if (t + 1u < eff_m) { SL = unpack_bf16_x4(PK.xy); SH = unpack_bf16_x4(PK.zw); } \
                 } else { \
                     uint rng = fast_seed_row(seed_base, J); \
                     PK = uvec4(pack_bf16_sr_x4(SL, rng), pack_bf16_sr_x4(SH, rng)); \
-                    if (t + 1u < pc.m) { SL = unpack_bf16_x4(PK.xy); SH = unpack_bf16_x4(PK.zw); } \
+                    if (t + 1u < eff_m) { SL = unpack_bf16_x4(PK.xy); SH = unpack_bf16_x4(PK.zw); } \
                 } \
             }
 
-        for (uint t = 0u; t < pc.m; t++) {
+        for (uint t = 0u; t < eff_m; t++) {
             float alpha = gbuf.data[t * 64u + head * 2u + 0u];
             float beta  = gbuf.data[t * 64u + head * 2u + 1u];
             uint cv4 = t * 2048u;
@@ -290,7 +296,7 @@ void main() {
             vec4 q_lo = qkbuf.data[qb + 0u]; vec4 q_hi = qkbuf.data[qb + 1u];
             vec4 k_lo = qkbuf.data[kb + 0u]; vec4 k_hi = qkbuf.data[kb + 1u];
             uint v_base = t * 8192u + 4096u + head * 128u;
-            uint step_seed = (pos0 + t) + 1u;
+            uint step_seed = (eff_pos0 + t) + 1u;
             uint seed_base = ((step_seed ^ pc.layer_salt) * 2654435761u) ^ (head * 4099u) ^ (lane16 * 131u);
 
             ROLL_ROW(sl0, sh0, pk0, j0)

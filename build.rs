@@ -18,6 +18,7 @@ const NONTEMPORAL_SHADERS: &[&str] = &[
     "hc_fused",
     "moe_router",
     "deltanet_step_batch",
+    "deltanet_spec_batch",
 ];
 
 fn find_glsl_compiler(manifest_dir: &Path) -> (PathBuf, bool) {

@@ -62,7 +62,7 @@ enum Cmd {
     BenchDeltanet,
     /// Run full Phase 1 verification & micro-benchmark suite
     All,
-    /// Live GPU-vs-CPU numerical verification of all Path A, Path B WMMA, WY DeltaNet, FA2 & MTP kernels
+    /// Live GPU-vs-CPU numerical verification of all Path A, Path B WMMA, INT8 KV, WY DeltaNet, FA2 & MTP kernels
     VerifyKernels,
     /// Path A barrier & kernel micro-diagnostics
     Diag,
@@ -98,9 +98,12 @@ enum Cmd {
         /// Native blk.40 MTP draft length (1..3)
         #[arg(long, default_value_t = 1)]
         mtp_draft: usize,
-        /// Lossless shortlist vocab size for blk.40 MTP LM head (0 = full 248320, default 65536)
+        /// Lossless shortlist vocab size for blk.40 greedy MTP LM head (0 = full 248320, default 65536)
         #[arg(long, default_value_t = DEFAULT_MTP_SHORTLIST)]
         mtp_shortlist: usize,
+        /// QSA KV cache precision: int8 | fp16 (int8 cuts KV UMA & attention BW by 49.2%!)
+        #[arg(long, default_value = "int8")]
+        kv_cache: String,
     },
     /// Phase 3: Verify Path B batched inference vs Path A (equivalence + zero cross-slot leakage)
     VerifyPathB {
@@ -152,6 +155,9 @@ enum Cmd {
         output_q4: bool,
         #[arg(long, default_value_t = true)]
         ple_ram: bool,
+        /// QSA KV cache precision: int8 | fp16
+        #[arg(long, default_value = "int8")]
+        kv_cache: String,
     },
     /// Phase 4: Run OpenAI-Compatible Dual-Path HTTP/1.1 + SSE Inference Server
     Serve {
@@ -186,9 +192,12 @@ enum Cmd {
         /// Native blk.40 MTP draft length (1..3)
         #[arg(long, default_value_t = 1)]
         mtp_draft: usize,
-        /// Lossless shortlist vocab size for blk.40 MTP LM head (0 = full 248320, default 65536)
+        /// Lossless shortlist vocab size for blk.40 greedy MTP LM head (0 = full 248320, default 65536)
         #[arg(long, default_value_t = DEFAULT_MTP_SHORTLIST)]
         mtp_shortlist: usize,
+        /// QSA KV cache precision: int8 | fp16 (int8 cuts KV UMA by 49.2%!)
+        #[arg(long, default_value = "int8")]
+        kv_cache: String,
     },
     /// Phase 4B: Verify & Benchmark Native blk.40 MTP, Prompt Lookup, Hybrid Speculation & Path B Gumbel-Max Sampling
     BenchSpec {
@@ -203,9 +212,12 @@ enum Cmd {
         output_q4: bool,
         #[arg(long, default_value_t = true)]
         ple_ram: bool,
-        /// Lossless shortlist vocab size for blk.40 MTP LM head (0 = full 248320, default 65536)
+        /// Lossless shortlist vocab size for blk.40 greedy MTP LM head (0 = full 248320, default 65536)
         #[arg(long, default_value_t = DEFAULT_MTP_SHORTLIST)]
         mtp_shortlist: usize,
+        /// QSA KV cache precision: int8 | fp16
+        #[arg(long, default_value = "int8")]
+        kv_cache: String,
     },
 }
 
@@ -308,14 +320,21 @@ fn main() -> Result<()> {
             speculative,
             mtp_draft,
             mtp_shortlist,
+            kv_cache,
         } => {
             let dn_mode = parse_deltanet_mode(&deltanet);
+            let kv_int8 = !kv_cache.eq_ignore_ascii_case("fp16");
             let spec_mode = SpecMode::parse(&speculative);
             let model = resolve_model_path(model)?;
-            let mut engine = Qwen4Engine::load(&ctx, &alloc, &model, max_ctx, dn_mode, !output_q4)?;
+            let mut engine = Qwen4Engine::load_ext(&ctx, &alloc, &model, max_ctx, dn_mode, !output_q4, kv_int8)?;
             let mut spec_eng = if spec_mode != SpecMode::Off {
-                Some(SpeculativeEngine::new_with_shortlist(
-                    &engine, &ctx, &alloc, spec_mode, mtp_draft, mtp_shortlist,
+                Some(SpeculativeEngine::new_ext(
+                    &engine,
+                    &ctx,
+                    &alloc,
+                    spec_mode,
+                    mtp_draft,
+                    mtp_shortlist,
                 )?)
             } else {
                 None
@@ -933,11 +952,13 @@ fn main() -> Result<()> {
             deltanet,
             output_q4,
             ple_ram,
+            kv_cache,
         } => {
             let dn_mode = parse_deltanet_mode(&deltanet);
+            let kv_int8 = !kv_cache.eq_ignore_ascii_case("fp16");
             let max_slots = burst_size.max(16);
             let model = resolve_model_path(model)?;
-            let mut path_a = Qwen4Engine::load(&ctx, &alloc, &model, 2048, dn_mode, !output_q4)?;
+            let mut path_a = Qwen4Engine::load_ext(&ctx, &alloc, &model, 2048, dn_mode, !output_q4, kv_int8)?;
             if ple_ram {
                 path_a.warmup_ple_ram()?;
             }
@@ -1246,11 +1267,13 @@ fn main() -> Result<()> {
             speculative,
             mtp_draft,
             mtp_shortlist,
+            kv_cache,
         } => {
             let dn_mode = parse_deltanet_mode(&deltanet);
+            let kv_int8 = !kv_cache.eq_ignore_ascii_case("fp16");
             let spec_mode = SpecMode::parse(&speculative);
             let model = resolve_model_path(model)?;
-            let path_a = Qwen4Engine::load(&ctx, &alloc, &model, max_ctx, dn_mode, !output_q4)?;
+            let path_a = Qwen4Engine::load_ext(&ctx, &alloc, &model, max_ctx, dn_mode, !output_q4, kv_int8)?;
             let mut dual = DualPathEngine::new_with_spec(
                 path_a,
                 &ctx,
@@ -1278,12 +1301,19 @@ fn main() -> Result<()> {
             output_q4,
             ple_ram,
             mtp_shortlist,
+            kv_cache,
         } => {
             let dn_mode = parse_deltanet_mode(&deltanet);
+            let kv_int8 = !kv_cache.eq_ignore_ascii_case("fp16");
             let model = resolve_model_path(model)?;
-            let mut engine = Qwen4Engine::load(&ctx, &alloc, &model, 2048, dn_mode, !output_q4)?;
-            let mut spec = SpeculativeEngine::new_with_shortlist(
-                &engine, &ctx, &alloc, SpecMode::Hybrid, 2, mtp_shortlist,
+            let mut engine = Qwen4Engine::load_ext(&ctx, &alloc, &model, 2048, dn_mode, !output_q4, kv_int8)?;
+            let mut spec = SpeculativeEngine::new_ext(
+                &engine,
+                &ctx,
+                &alloc,
+                SpecMode::Hybrid,
+                2,
+                mtp_shortlist,
             )?;
             let _ = engine
                 .gguf
@@ -1485,7 +1515,252 @@ fn main() -> Result<()> {
             }
             for s in slots { path_b.pool.free_slot(s); }
 
+            // 4. Verify Sprint 1: Stochastic temp=0.7 Rejection Sampling MTP + Long-Prompt Chunked Prefill -> MTP!
+            println!("\n======================================================================");
+            println!("  Sprint 1+2 Verification: Stochastic MTP (temp=0.7) & PP512 Breakdown");
+            println!("======================================================================");
+            spec.mode = SpecMode::Hybrid;
+            spec.mtp_draft_len = 1;
+            spec.stats = Default::default();
+            let (sfirst, _) = spec.prefill_prompt_with_params(&mut engine, &ctx, &prof, &workloads[0].1, 0.7, 40, 0.95, 12345)?;
+            let mut s_ids = vec![sfirst];
+            let mut s_gpu = 0.0f64;
+            let t_st = Instant::now();
+            let mut sc = sfirst;
+            let mut sstep = 0u64;
+            while s_ids.len() < max_tokens && !engine.tokenizer.is_stop_token(sc) {
+                let rem = max_tokens - s_ids.len();
+                let (acc, gs) = spec.step_speculative_with_params(
+                    &mut engine, &ctx, &prof, sc, rem, 0.7, 40, 0.95, 12345u64.wrapping_add(sstep * 7919),
+                )?;
+                s_gpu += gs;
+                sstep += 1;
+                for &tid in &acc {
+                    s_ids.push(tid);
+                    sc = tid;
+                    if engine.tokenizer.is_stop_token(tid) || s_ids.len() >= max_tokens { break; }
+                }
+            }
+            let s_wall = t_st.elapsed().as_secs_f64();
+            let s_n = (s_ids.len() - 1).max(1) as f64;
+            let s_txt: String = s_ids.iter().take(40).map(|&id| engine.tokenizer.decode_token(id)).collect();
+            println!(
+                "  [Stochastic Hybrid T=0.7] {:>3} tok | GPU = {:6.1} tok/s | Wall = {:6.1} tok/s | acc={:4.1}% mean={:.2}",
+                s_ids.len(), s_n / s_gpu, s_n / s_wall, spec.stats.accept_rate() * 100.0, spec.stats.mean_tokens_per_verify()
+            );
+            println!("    sample: {:?}", s_txt);
+
+            // 5. Profile PP512 & PP1024 Chunked Prefill GPU Breakdown + Verify WMMA FlashAttention-2 Exactness!
             path_b.destroy(&ctx.device);
+            let mut path_b_pf = PathBEngine::new_with_slots_mtp(&engine, &ctx, &alloc, 8, 1024, 2048, dn_mode, true)?;
+            let long_prompt: Vec<u32> = workloads[0].1.iter().copied().cycle().take(2048).collect();
+            let pslot = path_b_pf.pool.alloc_slot().unwrap();
+            let (_, g0, _) = path_b_pf.prefill_chunk_ext(&engine, &ctx, &prof, pslot, &long_prompt, 0, 512, false, None, spec.mtp_weights())?;
+            println!("  PP512  Chunk 0 (with fused blk.40 MTP KV) = {:.2} ms ({:.1} tok/s)", g0 * 1e3, 512.0 / g0);
+            path_b_pf.profile_prefill_chunk(&engine, &ctx, pslot, &long_prompt, 512, 512)?;
+            path_b_pf.profile_prefill_chunk(&engine, &ctx, pslot, &long_prompt, 1024, 1024)?;
+            path_b_pf.pool.free_slot(pslot);
+
+            // 6. Verify Non-Cyclic Long-Prompt (512 tok) Chunked Prefill -> Path A Native blk.40 MTP handoff!
+            let non_cyclic_text = format!(
+                "{}\n\n{}\n\n{}\n\nNow write a clear, detailed summary of how all three topics above connect to modern software engineering and hardware acceleration:",
+                "In systems architecture, memory bandwidth often dominates performance when batch sizes are small, whereas compute throughput dominates at large batch sizes. Designers bridge this gap by combining coalesced vector loads for decode with cooperative matrix instructions for prefill and batched execution.",
+                "Modern Mixture-of-Experts transformers activate only a small subset of parameters per token, drastically reducing floating-point operations while maintaining high model capacity. However, routing divergence across concurrent tokens requires token sorting and expert deduplication to avoid redundant memory traffic.",
+                "Hybrid sequence models mix linear recurrent state-space layers with periodic full-attention layers. The recurrent layers maintain constant-size state matrices across arbitrary sequence lengths, while the attention layers provide exact random-access retrieval over the entire conversation history.",
+            );
+            let mut lp_toks = engine.tokenizer.encode(&non_cyclic_text);
+            while lp_toks.len() < 420 {
+                let extra = format!(" Section {}: evaluate latency, cache locality, quantization error bounds, and scheduling fairness.", lp_toks.len());
+                lp_toks.extend_from_slice(&engine.tokenizer.encode(&extra));
+            }
+            let pslot2 = path_b_pf.pool.alloc_slot().unwrap();
+            let lp_len = lp_toks.len();
+            let (first_lp, _, _) = path_b_pf.prefill_chunk_ext(&engine, &ctx, &prof, pslot2, &lp_toks, 0, lp_len, true, None, spec.mtp_weights())?;
+            path_b_pf.sync_slot_to_path_a_mtp(
+                &mut engine, &ctx, &prof, pslot2, lp_len, &lp_toks,
+                spec.mtp_weights().map(|m| (&m.k_cache, &m.v_cache)),
+            )?;
+            let pgs = spec.prime_mtp_last_token(&engine, &ctx, &prof, path_b_pf.pool.last_res_hc_bda(pslot2), first_lp, (lp_len - 1) as u32, 0.0, 40, 0.95, 42)?;
+            spec.mode = SpecMode::Mtp;
+            spec.mtp_draft_len = 1;
+            spec.stats = Default::default();
+            let mut lp_ids = vec![first_lp];
+            let mut lp_gpu = 0.0f64;
+            let t_lp = Instant::now();
+            let mut lc = first_lp;
+            while lp_ids.len() < 64 && !engine.tokenizer.is_stop_token(lc) {
+                let rem = 64 - lp_ids.len();
+                let (acc, gs) = spec.step_speculative(&mut engine, &ctx, &prof, lc, rem)?;
+                lp_gpu += gs;
+                for &tid in &acc {
+                    lp_ids.push(tid);
+                    lc = tid;
+                    if engine.tokenizer.is_stop_token(tid) || lp_ids.len() >= 64 { break; }
+                }
+            }
+            let lp_wall = t_lp.elapsed().as_secs_f64();
+            let lp_n = (lp_ids.len() - 1).max(1) as f64;
+            let lp_sample: String = lp_ids.iter().take(36).map(|&id| engine.tokenizer.decode_token(id)).collect();
+            println!(
+                "  [Long-Prompt {} -> Pure blk.40 MTP] prime={:.2}ms | {:>2} tok | GPU = {:6.1} tok/s | Wall = {:6.1} tok/s | mtp_acc={:4.1}% mean={:.2}",
+                lp_len, pgs * 1e3, lp_ids.len(), lp_n / lp_gpu, lp_n / lp_wall, spec.stats.mtp_accept_rate() * 100.0, spec.stats.mean_tokens_per_verify()
+            );
+            println!("    sample: {:?}", lp_sample);
+            path_b_pf.pool.free_slot(pslot2);
+
+            // 7. Verify & Benchmark Sprint 4B: Path B Batched MTP (B=8, M=2) vs Baseline Path B (B=8)!
+            if let Some(mtp_w) = spec.mtp_weights() {
+                println!("\n======================================================================");
+                println!("  Sprint 4B Verification: Path B Batched MTP (B=8, M=2) vs Baseline (B=8)");
+                println!("======================================================================");
+                let b8_prompts = [
+                    "Explain step by step how a binary search tree balances insertions and deletions in computer science.",
+                    "Write a clear Python function to compute the shortest path in a weighted graph using Dijkstra's algorithm.",
+                    "Summarize the key architectural differences between unified memory APUs and discrete PCIe GPUs.",
+                    "Question: A train leaves Station A at 90 km/h and travels for 3.5 hours. Calculate the total distance traveled.",
+                    "Describe how HTTP/3 over QUIC eliminates head-of-line blocking compared to HTTP/2 over TCP.",
+                    "Explain the Rust borrow checker rules for mutable and immutable references with a short example.",
+                    "Compare symmetric per-token INT8 KV cache quantization with FP16 KV cache in terms of memory and accuracy.",
+                    "Outline the main stages of photosynthesis in plant chloroplasts, from light reactions to the Calvin cycle.",
+                ];
+                let b8_toks: Vec<Vec<u32>> = b8_prompts
+                    .iter()
+                    .map(|p| engine.tokenizer.encode_chat(&[ChatMessage::text("user", *p)], false).0)
+                    .collect();
+                let b8_steps = 48usize;
+
+                // 7a. Baseline Path B (B=8 standard 1-tok/seq)
+                let mut base_slots = Vec::with_capacity(8);
+                let mut base_hists: Vec<Vec<u32>> = Vec::with_capacity(8);
+                let mut base_gens: Vec<Vec<u32>> = Vec::with_capacity(8);
+                let mut base_cur = vec![0u32; 8];
+                for i in 0..8 {
+                    let sl = path_b_pf.pool.alloc_slot().unwrap();
+                    let (first, _, _) = path_b_pf.prefill_chunk_ext(&engine, &ctx, &prof, sl, &b8_toks[i], 0, b8_toks[i].len(), true, None, None)?;
+                    base_slots.push(sl);
+                    base_hists.push(b8_toks[i].clone());
+                    base_gens.push(vec![first]);
+                    base_cur[i] = first;
+                }
+                let mut b8_base_gpu = 0.0f64;
+                let t_b8_base = Instant::now();
+                for _ in 1..b8_steps {
+                    let inps: Vec<BatchTokenInput<'_>> = (0..8)
+                        .map(|i| BatchTokenInput {
+                            slot_id: base_slots[i],
+                            pos: base_hists[i].len() as u32,
+                            tok: base_cur[i],
+                            history_before: &base_hists[i],
+                        })
+                        .collect();
+                    let (preds, gs, _) = path_b_pf.step_batch(&engine, &ctx, &prof, &inps, true)?;
+                    b8_base_gpu += gs;
+                    for i in 0..8 {
+                        base_hists[i].push(base_cur[i]);
+                        base_cur[i] = preds[i];
+                        base_gens[i].push(preds[i]);
+                    }
+                }
+                let b8_base_wall = t_b8_base.elapsed().as_secs_f64();
+                let b8_base_ntok = (8 * (b8_steps - 1)) as f64;
+                for sl in base_slots {
+                    path_b_pf.pool.free_slot(sl);
+                }
+                println!(
+                    "  [Path B Baseline  (B=8)] {:>3} tok | GPU = {:6.1} tok/s ({:5.1}/seq) | Wall = {:6.1} tok/s",
+                    b8_base_ntok as usize,
+                    b8_base_ntok / b8_base_gpu,
+                    b8_base_ntok / b8_base_gpu / 8.0,
+                    b8_base_ntok / b8_base_wall
+                );
+
+                // 7b. Path B Batched MTP (B=8, M=2)
+                let mut sp_slots = Vec::with_capacity(8);
+                let mut sp_hists: Vec<Vec<u32>> = Vec::with_capacity(8);
+                let mut sp_gens: Vec<Vec<u32>> = Vec::with_capacity(8);
+                let mut sp_cur = vec![0u32; 8];
+                let mut prime_entries = Vec::with_capacity(8);
+                for i in 0..8 {
+                    let sl = path_b_pf.pool.alloc_slot().unwrap();
+                    let (first, _, _) = path_b_pf.prefill_chunk_ext(&engine, &ctx, &prof, sl, &b8_toks[i], 0, b8_toks[i].len(), true, None, Some(mtp_w))?;
+                    sp_slots.push(sl);
+                    sp_hists.push(b8_toks[i].clone());
+                    sp_gens.push(vec![first]);
+                    sp_cur[i] = first;
+                    prime_entries.push((sl, (b8_toks[i].len() - 1) as u32, first));
+                }
+                let (mut drafts, prime_gs) = path_b_pf.step_batch_mtp_prime(&engine, mtp_w, &ctx, &prof, &prime_entries)?;
+                let mut b8_sp_gpu = 0.0f64;
+                let mut b8_sp_ver = 0.0f64;
+                let mut b8_sp_cd = 0.0f64;
+                let mut b8_sp_prop = 0usize;
+                let mut b8_sp_acc = 0usize;
+                let mut b8_sp_ntok = 0usize;
+                let t_b8_sp = Instant::now();
+                while sp_gens.iter().any(|g| g.len() < b8_steps) {
+                    let inps: Vec<model::path_b::BatchSpecM2Input<'_>> = (0..8)
+                        .map(|i| model::path_b::BatchSpecM2Input {
+                            slot_id: sp_slots[i],
+                            pos0: sp_hists[i].len() as u32,
+                            base_tok: sp_cur[i],
+                            draft_tok: drafts[i],
+                            history_before: &sp_hists[i],
+                            rem_budget: 2,
+                        })
+                        .collect();
+                    let out = path_b_pf.step_batch_spec_m2(&engine, mtp_w, &ctx, &prof, &inps)?;
+                    b8_sp_ver += out.verify_gpu_s;
+                    b8_sp_cd += out.commit_draft_gpu_s;
+                    b8_sp_gpu += out.verify_gpu_s + out.commit_draft_gpu_s;
+                    b8_sp_prop += 8;
+                    b8_sp_acc += out.draft_accepted;
+                    for i in 0..8 {
+                        let acc = &out.accepted_tokens[i];
+                        b8_sp_ntok += acc.len();
+                        sp_hists[i].push(sp_cur[i]);
+                        if acc.len() == 2 {
+                            sp_hists[i].push(drafts[i]);
+                        }
+                        for &t in acc {
+                            sp_gens[i].push(t);
+                        }
+                        sp_cur[i] = *acc.last().unwrap();
+                        drafts[i] = out.next_drafts[i].unwrap_or(0);
+                    }
+                }
+                let b8_sp_wall = t_b8_sp.elapsed().as_secs_f64();
+                let mut exact_seqs = 0usize;
+                let mut min_match = b8_steps;
+                for i in 0..8 {
+                    let m = base_gens[i].iter().zip(sp_gens[i].iter()).take_while(|(a, b)| a == b).count();
+                    min_match = min_match.min(m);
+                    if m >= b8_steps {
+                        exact_seqs += 1;
+                    }
+                }
+                for sl in sp_slots {
+                    path_b_pf.pool.free_slot(sl);
+                }
+                let sp_gpu_tps = b8_sp_ntok as f64 / b8_sp_gpu;
+                let sp_wall_tps = b8_sp_ntok as f64 / b8_sp_wall;
+                println!(
+                    "  [Path B BatchedMTP(B=8)] {:>3} tok | GPU = {:6.1} tok/s ({:5.1}/seq) | Wall = {:6.1} tok/s ({:.2}x) | exact={}/8 (min={}/{}) | acc={:4.1}% | prime={:.2}ms ver={:.0}ms cd={:.0}ms",
+                    b8_sp_ntok,
+                    sp_gpu_tps,
+                    sp_gpu_tps / 8.0,
+                    sp_wall_tps,
+                    sp_wall_tps / (b8_base_ntok / b8_base_wall),
+                    exact_seqs,
+                    min_match,
+                    b8_steps,
+                    (b8_sp_acc as f64 / b8_sp_prop.max(1) as f64) * 100.0,
+                    prime_gs * 1e3,
+                    b8_sp_ver * 1e3,
+                    b8_sp_cd * 1e3
+                );
+            }
+
+            path_b_pf.destroy(&ctx.device);
             spec.destroy(&ctx.device);
             engine.destroy(&ctx.device);
             Ok(())

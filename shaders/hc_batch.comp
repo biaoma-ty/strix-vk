@@ -13,6 +13,7 @@
 //   mode 2 (dispatch 1,  B, 1): Fallback 128-bit uvec4 gate_f16[B, 8192] + xn_f16[B, 8192] -> cur_f16[B, 2048]
 //   mode 3 (dispatch 8,  B, 1): Vectorized 128-bit Init res_hc[B, 8192] from emb_f32[B, 2048] + ple_emb_f32 -> ple_emb_f16
 //   mode 4 (dispatch 8,  B, 1): Vectorized 128-bit Standalone HC Combine (FP16 block_out -> FP32 res_hc)
+//   mode 5 (dispatch 4,  B, 1): blk.40 MTP Pre [enorm(emb) ; hnorm(h)] -> eh_in_f16[B*4, 4096]
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer Vec4Buf  { vec4 data[]; };
@@ -138,5 +139,54 @@ void main() {
         vec4 bv = vec4(unpackHalf2x16(br.x), unpackHalf2x16(br.y));
         uint ridx = tok * 2048u + gid_v4;
         res_v4.data[ridx] = fma(w_inj, bv, res_v4.data[ridx]);
+    } else if (pc.mode == 5u) {
+        // blk.40 MTP Pre: [enorm(emb[tok]) ; hnorm(h[tok, c])] -> eh_in_f16[tok*4 + c, 4096]
+        // Dispatch (4, T, 1): a=emb[T,2048] F32, b=h[T,8192] F32, c=enorm[2048] F32, d=hnorm[8192] F32, e=eh_in_f16
+        uint c = gl_WorkGroupID.x;
+        Vec4Buf  emb_v4 = Vec4Buf(pc.a_bda);
+        Vec4Buf  h_v4   = Vec4Buf(pc.b_bda);
+        Vec4Buf  ew_v4  = Vec4Buf(pc.c_bda);
+        Vec4Buf  hw_v4  = Vec4Buf(pc.d_bda);
+        Uvec2Buf out_u2 = Uvec2Buf(pc.e_bda);
+
+        uint e_base = tok * 512u;
+        vec4 e0 = emb_v4.data[e_base + tid];
+        vec4 e1 = emb_v4.data[e_base + tid + 256u];
+        float ss_e = subgroupAdd(dot(e0, e0) + dot(e1, e1));
+        if (lane == 0u) smem_red[sg] = ss_e;
+        barrier();
+        if (tid == 0u) {
+            float tot = smem_red[0] + smem_red[1] + smem_red[2] + smem_red[3]
+                      + smem_red[4] + smem_red[5] + smem_red[6] + smem_red[7];
+            smem_red[0] = inversesqrt(tot / 2048.0 + pc.eps);
+        }
+        barrier();
+        vec4 inv_e = vec4(smem_red[0]);
+
+        uint hw_base = c * 512u;
+        uint h_base  = tok * 2048u + hw_base;
+        vec4 h0 = h_v4.data[h_base + tid];
+        vec4 h1 = h_v4.data[h_base + tid + 256u];
+        float ss_h = subgroupAdd(dot(h0, h0) + dot(h1, h1));
+        if (lane == 0u) smem_red[sg] = ss_h;
+        barrier();
+        if (tid == 0u) {
+            float tot = smem_red[0] + smem_red[1] + smem_red[2] + smem_red[3]
+                      + smem_red[4] + smem_red[5] + smem_red[6] + smem_red[7];
+            smem_red[0] = inversesqrt(tot / 2048.0 + pc.eps);
+        }
+        barrier();
+        vec4 inv_h = vec4(smem_red[0]);
+
+        vec4 en0 = e0 * inv_e * ew_v4.data[tid];
+        vec4 en1 = e1 * inv_e * ew_v4.data[tid + 256u];
+        vec4 hn0 = h0 * inv_h * hw_v4.data[hw_base + tid];
+        vec4 hn1 = h1 * inv_h * hw_v4.data[hw_base + tid + 256u];
+
+        uint o_base = (tok * 4u + c) * 1024u;
+        out_u2.data[o_base + tid]               = uvec2(packHalf2x16(en0.xy), packHalf2x16(en0.zw));
+        out_u2.data[o_base + tid + 256u]        = uvec2(packHalf2x16(en1.xy), packHalf2x16(en1.zw));
+        out_u2.data[o_base + 512u + tid]        = uvec2(packHalf2x16(hn0.xy), packHalf2x16(hn0.zw));
+        out_u2.data[o_base + 512u + tid + 256u] = uvec2(packHalf2x16(hn1.xy), packHalf2x16(hn1.zw));
     }
 }

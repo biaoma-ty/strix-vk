@@ -5,13 +5,13 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::Instant;
 
 use crate::model::mtp::{SpecMode, SpeculativeEngine, DEFAULT_MTP_SHORTLIST};
-use crate::model::path_b::{BatchTokenInput, PathBEngine, KV_PAGE_SIZE};
+use crate::model::path_b::{BatchSpecM2Input, BatchTokenInput, PathBEngine, KV_PAGE_SIZE};
 use crate::model::qwen4::Qwen4Engine;
 use crate::model::tokenizer::Utf8StreamDecoder;
 use crate::serve::prefix_cache::PrefixStateCache;
 use crate::vk::{GpuProfiler, UmaAllocator, VkContext};
 
-pub const DEFAULT_PREFILL_CHUNK: usize = 512;
+pub const DEFAULT_PREFILL_CHUNK: usize = 1024;
 
 #[derive(Debug, Clone)]
 pub struct SamplingParams {
@@ -120,7 +120,8 @@ pub struct ManagedSeq {
     pub in_thinking: bool,
     pub cache_checked: bool,
     pub cached_prefix_tokens: usize,
-    pub cached_mtp_entry: Option<usize>,
+    pub mtp_kv_synced_len: usize,
+    pub next_draft: Option<u32>,
     pub utf8: Utf8StreamDecoder,
     pub text_tail: String,
     pub created_at: Instant,
@@ -201,7 +202,8 @@ impl DualPathEngine {
         mtp_shortlist: usize,
     ) -> Result<Self> {
         let scratch_batch = max_slots.max(DEFAULT_PREFILL_CHUNK);
-        let path_b = PathBEngine::new_with_slots(
+        let enable_mtp_kv = matches!(spec_mode, SpecMode::Mtp | SpecMode::Hybrid);
+        let path_b = PathBEngine::new_with_slots_mtp(
             &path_a,
             ctx,
             alloc,
@@ -209,11 +211,12 @@ impl DualPathEngine {
             scratch_batch,
             max_ctx,
             deltanet_mode,
+            enable_mtp_kv,
         )?;
         let n_dn = path_a.cfg.is_recr.iter().filter(|&&b| b).count();
         let prefix_cache = PrefixStateCache::new(ctx, alloc, n_dn, prefix_cache_entries, deltanet_mode)?;
         let spec = if spec_mode != SpecMode::Off {
-            Some(SpeculativeEngine::new_with_shortlist(
+            Some(SpeculativeEngine::new_ext(
                 &path_a,
                 ctx,
                 alloc,
@@ -327,22 +330,31 @@ impl DualPathEngine {
 
     /// Flush Path A live state back to its `PagedStatePool` slot before transitioning to Path B.
     fn flush_path_a_to_slot(&mut self, ctx: &VkContext, prof: &GpuProfiler) -> Result<()> {
-        self.mtp_owner_req_id = None;
-        if let Some(ref mut sp) = self.spec {
-            sp.flush_opt_to_engine(&self.path_a, ctx, prof)?;
-        }
+        let was_mtp_owner = self.mtp_owner_req_id.take();
         let Some(owner) = self.path_a_owner.take() else {
             return Ok(());
         };
-        if let Some(seq) = self.active.iter().find(|s| s.req_id == owner.req_id) {
+        if let Some(seq) = self.active.iter_mut().find(|s| s.req_id == owner.req_id) {
             let new_len = seq.history.len();
-            let sync_s = self.path_b.sync_path_a_to_slot(
+            let mtp_kv = if was_mtp_owner == Some(owner.req_id) {
+                seq.mtp_kv_synced_len = new_len;
+                seq.next_draft = self.spec.as_ref().and_then(|sp| sp.cached_mtp_draft());
+                self.spec
+                    .as_ref()
+                    .and_then(|sp| sp.mtp_weights())
+                    .map(|m| (&m.k_cache, &m.v_cache))
+            } else {
+                seq.next_draft = None;
+                None
+            };
+            let sync_s = self.path_b.sync_path_a_to_slot_mtp(
                 &self.path_a,
                 ctx,
                 prof,
                 owner.slot_id,
                 owner.kv_synced_pos,
                 new_len,
+                mtp_kv,
             )?;
             self.metrics.path_a_to_b_switches += 1;
             self.metrics.total_sync_ms += sync_s * 1e3;
@@ -350,7 +362,7 @@ impl DualPathEngine {
         Ok(())
     }
 
-    /// Ensure the single active sequence is loaded into Path A state for full-speed 88 tok/s static-CB decode.
+    /// Ensure the single active sequence is loaded into Path A state (including synced `blk.40` MTP KV!).
     fn ensure_path_a_owner(&mut self, seq_idx: usize, ctx: &VkContext, prof: &GpuProfiler) -> Result<()> {
         let req_id = self.active[seq_idx].req_id;
         if let Some(ref owner) = self.path_a_owner {
@@ -361,13 +373,24 @@ impl DualPathEngine {
         self.flush_path_a_to_slot(ctx, prof)?;
         let slot_id = self.active[seq_idx].slot_id;
         let seq_len = self.active[seq_idx].history.len();
-        let sync_s = self.path_b.sync_slot_to_path_a(
+        let mtp_synced_len = self.active[seq_idx].mtp_kv_synced_len;
+        let has_mtp_kv = mtp_synced_len > 0 && mtp_synced_len + 1 >= seq_len;
+        let mtp_kv = if has_mtp_kv {
+            self.spec
+                .as_ref()
+                .and_then(|sp| sp.mtp_weights())
+                .map(|m| (&m.k_cache, &m.v_cache))
+        } else {
+            None
+        };
+        let sync_s = self.path_b.sync_slot_to_path_a_mtp(
             &mut self.path_a,
             ctx,
             prof,
             slot_id,
             seq_len,
             &self.active[seq_idx].history,
+            mtp_kv,
         )?;
         self.path_a_owner = Some(PathAOwner {
             req_id,
@@ -376,6 +399,41 @@ impl DualPathEngine {
         });
         self.metrics.path_b_to_a_switches += 1;
         self.metrics.total_sync_ms += sync_s * 1e3;
+
+        // If Chunked Prefill populated `blk.40` MTP KV for `0..seq_len-1`, prime the final prompt token
+        // (`pos = seq_len - 1`) with `first_tok` right now so Native blk.40 MTP runs from decode step 1!
+        if mtp_synced_len + 1 == seq_len {
+            if let Some(first_tok) = self.active[seq_idx].pending_tok {
+                if let Some(ref mut sp) = self.spec {
+                    if matches!(sp.mode, SpecMode::Mtp | SpecMode::Hybrid) && sp.mtp_weights().is_some() {
+                        let p = &self.active[seq_idx].params;
+                        let last_h_bda = self.path_b.pool.last_res_hc_bda(slot_id);
+                        let pgs = sp.prime_mtp_last_token(
+                            &self.path_a,
+                            ctx,
+                            prof,
+                            last_h_bda,
+                            first_tok,
+                            (seq_len - 1) as u32,
+                            p.temperature,
+                            p.top_k,
+                            p.top_p,
+                            p.seed.wrapping_add(0x517cc1b7),
+                        )?;
+                        self.active[seq_idx].mtp_kv_synced_len = seq_len;
+                        self.mtp_owner_req_id = Some(req_id);
+                        self.metrics.total_sync_ms += pgs * 1e3;
+                    }
+                }
+            }
+        } else if mtp_synced_len == seq_len {
+            if let Some(ref mut sp) = self.spec {
+                if matches!(sp.mode, SpecMode::Mtp | SpecMode::Hybrid) && sp.mtp_weights().is_some() {
+                    sp.set_mtp_state(seq_len, self.active[seq_idx].next_draft);
+                    self.mtp_owner_req_id = Some(req_id);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -407,7 +465,8 @@ impl DualPathEngine {
                 in_thinking: req.is_chat && req.enable_thinking,
                 cache_checked: false,
                 cached_prefix_tokens: 0,
-                cached_mtp_entry: None,
+                mtp_kv_synced_len: 0,
+                next_draft: None,
                 utf8: Utf8StreamDecoder::new(),
                 text_tail: String::new(),
                 created_at: Instant::now(),
@@ -436,7 +495,7 @@ impl DualPathEngine {
             .find_longest_match(&self.active[seq_idx].prompt_tokens);
         if let Some((entry_idx, _)) = matched {
             let slot_id = self.active[seq_idx].slot_id;
-            let (plen, _gpu_s) = self.prefix_cache.restore_to_slot(
+            let (plen, _gpu_s, mtp_ready) = self.prefix_cache.restore_to_slot(
                 entry_idx,
                 &mut self.path_b.pool,
                 ctx,
@@ -446,8 +505,21 @@ impl DualPathEngine {
             let prefix_slice = self.active[seq_idx].prompt_tokens[..plen].to_vec();
             self.active[seq_idx].history = prefix_slice;
             self.active[seq_idx].cached_prefix_tokens = plen;
-            if self.prefix_cache.entry_has_mtp_kv(entry_idx) {
-                self.active[seq_idx].cached_mtp_entry = Some(entry_idx);
+            // Fix up the single boundary position `P - 1` in slot's private CoW page with this request's `prompt[P]`!
+            if mtp_ready && plen > 0 && self.active[seq_idx].prompt_tokens.len() > plen {
+                if let Some(mtp_w) = self.spec.as_ref().and_then(|sp| sp.mtp_weights()) {
+                    let next_tok = self.active[seq_idx].prompt_tokens[plen];
+                    let _ = self.path_b.prime_mtp_kv_single(
+                        &self.path_a,
+                        mtp_w,
+                        ctx,
+                        prof,
+                        slot_id,
+                        (plen - 1) as u32,
+                        next_tok,
+                    )?;
+                    self.active[seq_idx].mtp_kv_synced_len = plen;
+                }
             }
         } else {
             self.prefix_cache.record_miss();
@@ -627,21 +699,19 @@ impl DualPathEngine {
                     self.check_prefix_cache_for_seq(i, ctx, prof)?;
                 }
                 let rem = self.active[i].prompt_tokens.len() - self.active[i].history.len();
-                let mtp_active = self
-                    .spec
-                    .as_ref()
-                    .map(|sp| sp.has_mtp() && matches!(sp.mode, SpecMode::Mtp | SpecMode::Hybrid))
-                    .unwrap_or(false);
                 let solo_mtp_direct = self.active.len() == 1
-                    && self.active[i].params.temperature <= 1e-4
-                    && rem <= 256
-                    && mtp_active
-                    && ((self.active[i].history.is_empty() && self.active[i].cached_prefix_tokens == 0)
-                        || self.active[i].cached_mtp_entry.is_some());
+                    && self.active[i].history.is_empty()
+                    && self.active[i].cached_prefix_tokens == 0
+                    && rem <= 64
+                    && self
+                        .spec
+                        .as_ref()
+                        .map(|sp| matches!(sp.mode, SpecMode::Mtp | SpecMode::Hybrid))
+                        .unwrap_or(false);
                 let want_chunk = !solo_mtp_direct
                     && (rem >= 48
-                        || (self.active.len() < 8 && rem >= 16)
-                        || (self.active.len() == 1 && self.active[i].cached_prefix_tokens > 0 && rem >= 4));
+                        || (self.active.len() <= 16 && rem >= 16)
+                        || (self.active.len() == 1 && self.active[i].cached_prefix_tokens > 0 && rem >= 1));
                 if want_chunk {
                     long_prefill_idx = Some(i);
                     break;
@@ -691,7 +761,21 @@ impl DualPathEngine {
             let end_pos = start_pos + chunk_len;
             let is_final = end_pos == total_len;
             let slot_id = self.active[i].slot_id;
-            let (pred_tok, gpu_s, _) = self.path_b.prefill_chunk(
+            let sample_cfg = if is_final && self.active[i].params.temperature > 1e-4 {
+                Some((
+                    self.active[i].params.temperature,
+                    (self.active[i].params.seed ^ (self.active[i].req_id.wrapping_mul(0x9e37_79b9))) as u32,
+                ))
+            } else {
+                None
+            };
+            let mtp_aligned = self.active[i].mtp_kv_synced_len == start_pos;
+            let mtp_ref = if mtp_aligned {
+                self.spec.as_ref().and_then(|sp| sp.mtp_weights())
+            } else {
+                None
+            };
+            let (pred_tok, gpu_s, _) = self.path_b.prefill_chunk_ext(
                 &self.path_a,
                 ctx,
                 prof,
@@ -700,8 +784,14 @@ impl DualPathEngine {
                 start_pos,
                 chunk_len,
                 is_final,
+                sample_cfg,
+                mtp_ref,
             )?;
 
+            if mtp_ref.is_some() {
+                let avail = total_len.saturating_sub(start_pos + 1);
+                self.active[i].mtp_kv_synced_len = start_pos + chunk_len.min(avail);
+            }
             let chunk_slice = self.active[i].prompt_tokens[start_pos..end_pos].to_vec();
             self.active[i].history.extend_from_slice(&chunk_slice);
             self.metrics.prefill_chunks += 1;
@@ -743,53 +833,27 @@ impl DualPathEngine {
                     kv_synced_pos: 0,
                 });
                 let prompt = self.active[seq_idx].prompt_tokens.clone();
-                let greedy = self.active[seq_idx].params.temperature <= 1e-4;
-                let use_mtp_pf = greedy
-                    && self
-                        .spec
-                        .as_ref()
-                        .map(|sp| matches!(sp.mode, SpecMode::Mtp | SpecMode::Hybrid))
-                        .unwrap_or(false);
+                let use_mtp_pf = self
+                    .spec
+                    .as_ref()
+                    .map(|sp| matches!(sp.mode, SpecMode::Mtp | SpecMode::Hybrid))
+                    .unwrap_or(false);
 
                 if use_mtp_pf {
-                    // Optional PrefixStateCache checkpoint (system prompt or aligned prefix) WITH blk.40 MTP KV!
-                    let ckpt_pos = if self.prefix_cache.max_entries > 0 {
-                        let sys_ckpt = self.active[seq_idx]
-                            .system_prefix_end
-                            .map(|e| (e / KV_PAGE_SIZE) * KV_PAGE_SIZE)
-                            .filter(|&c| c >= KV_PAGE_SIZE && c < prompt.len());
-                        sys_ckpt.or_else(|| {
-                            let pa = ((prompt.len().saturating_sub(1)) / KV_PAGE_SIZE) * KV_PAGE_SIZE;
-                            if pa >= 32 && pa < prompt.len() { Some(pa) } else { None }
-                        })
-                    } else {
-                        None
-                    };
-
-                    let (pred, pf_gpu_s) = if let Some(ckpt) = ckpt_pos {
-                        let sp = self.spec.as_mut().unwrap();
-                        let gs1 = sp.prefill_prefix_only(&mut self.path_a, ctx, prof, &prompt, ckpt)?;
-                        // Sync trunk prefix 0..ckpt into slot_id and snapshot BOTH trunk + blk.40 KV into PrefixStateCache!
-                        let _ = self.path_b.sync_path_a_to_slot(&self.path_a, ctx, prof, slot_id, 0, ckpt)?;
-                        let _ = self.prefix_cache.insert_from_slot_with_mtp(
-                            &mut self.path_b.pool,
-                            ctx,
-                            prof,
-                            slot_id,
-                            &prompt[..ckpt],
-                            sp.mtp_kv_buffers(),
-                        )?;
-                        if let Some(ref mut owner) = self.path_a_owner {
-                            owner.kv_synced_pos = ckpt;
-                        }
-                        let (p, gs2) = sp.prefill_suffix_from(&mut self.path_a, ctx, prof, &prompt[..ckpt], &prompt[ckpt..])?;
-                        (p, gs1 + gs2)
-                    } else {
-                        let sp = self.spec.as_mut().unwrap();
-                        sp.prefill_prompt(&mut self.path_a, ctx, prof, &prompt)?
-                    };
-
+                    let p = &self.active[seq_idx].params;
+                    let sp = self.spec.as_mut().unwrap();
+                    let (pred, pf_gpu_s) = sp.prefill_prompt_with_params(
+                        &mut self.path_a,
+                        ctx,
+                        prof,
+                        &prompt,
+                        p.temperature,
+                        p.top_k,
+                        p.top_p,
+                        p.seed,
+                    )?;
                     self.active[seq_idx].history = prompt.clone();
+                    self.active[seq_idx].mtp_kv_synced_len = prompt.len();
                     self.mtp_owner_req_id = Some(req_id);
                     self.metrics.prefill_tokens += prompt.len() as u64;
                     self.metrics.prefill_gpu_ms += pf_gpu_s * 1e3;
@@ -828,42 +892,8 @@ impl DualPathEngine {
             // Ensure single sequence's state is loaded in Path A (0 ms if already owned, ~0.35 ms once on transition!)
             self.ensure_path_a_owner(seq_idx, ctx, prof)?;
 
-            // Handle remaining suffix after a prefix cache hit on Path A (+ restore blk.40 MTP KV if cached!)
+            // Handle any tiny remaining suffix (1..3 tokens after a prefix cache hit) on Path A
             if self.active[seq_idx].history.len() < self.active[seq_idx].prompt_tokens.len() {
-                let greedy = self.active[seq_idx].params.temperature <= 1e-4;
-                if greedy {
-                    if let Some(entry_idx) = self.active[seq_idx].cached_mtp_entry.take() {
-                        let can_mtp = self
-                            .spec
-                            .as_ref()
-                            .map(|sp| sp.has_mtp() && matches!(sp.mode, SpecMode::Mtp | SpecMode::Hybrid))
-                            .unwrap_or(false);
-                        if can_mtp {
-                            let sp = self.spec.as_mut().unwrap();
-                            if let Some((kb, vb)) = sp.mtp_kv_buffers_mut() {
-                                if let Some(restored_len) = self.prefix_cache.restore_mtp_kv(entry_idx, kb, vb) {
-                                    sp.set_mtp_kv_restored(restored_len);
-                                    let prefix = self.active[seq_idx].history.clone();
-                                    let suffix = self.active[seq_idx].prompt_tokens[prefix.len()..].to_vec();
-                                    let (pred, gs) = sp.prefill_suffix_from(
-                                        &mut self.path_a,
-                                        ctx,
-                                        prof,
-                                        &prefix,
-                                        &suffix,
-                                    )?;
-                                    self.active[seq_idx].history.extend_from_slice(&suffix);
-                                    self.mtp_owner_req_id = Some(self.active[seq_idx].req_id);
-                                    self.metrics.prefill_tokens += suffix.len() as u64;
-                                    self.metrics.prefill_gpu_ms += gs * 1e3;
-                                    self.emit_token(seq_idx, pred, "A");
-                                    self.publish_metrics();
-                                    return Ok(true);
-                                }
-                            }
-                        }
-                    }
-                }
                 let start = self.active[seq_idx].history.len();
                 let total = self.active[seq_idx].prompt_tokens.len();
                 let tok = self.active[seq_idx].prompt_tokens[start];
@@ -888,29 +918,49 @@ impl DualPathEngine {
                 return Ok(true);
             }
 
-            // Steady-state Path A decode: use Speculative Decoding (MTP / Prompt Lookup) when greedy & enabled!
+            // Steady-state Path A decode: Lossless Speculative Decoding (MTP / Prompt Lookup)
+            // enabled for BOTH greedy (`temp == 0`) AND stochastic (`temp > 0`, exact Leviathan-Chen)!
             let tok = self.active[seq_idx].pending_tok.unwrap();
             let req_id = self.active[seq_idx].req_id;
-            let greedy = self.active[seq_idx].params.temperature <= 1e-4;
+            let ctx_rem = self
+                .max_ctx
+                .saturating_sub(self.active[seq_idx].history.len() + 1);
             let rem_budget = self.active[seq_idx]
                 .params
                 .max_tokens
-                .saturating_sub(self.active[seq_idx].generated.len());
+                .saturating_sub(self.active[seq_idx].generated.len())
+                .min(ctx_rem);
 
-            if greedy && rem_budget > 1 && self.spec.is_some() {
+            if rem_budget > 1 && self.spec.is_some() {
                 let mtp_synced = self.mtp_owner_req_id == Some(req_id);
+                let p = self.active[seq_idx].params.clone();
+                let step_seed = p
+                    .seed
+                    .wrapping_add((self.active[seq_idx].generated.len() as u64).wrapping_mul(0x9e37_79b9))
+                    ^ req_id.wrapping_mul(0xbf58_476d_1ce4_e5b9);
                 let sp = self.spec.as_mut().unwrap();
                 let orig_mode = sp.mode;
-                // If MTP KV wasn't initialized for this sequence (e.g. came from Prefix Cache / Path B),
-                // safely use zero-overhead Prompt Lookup without touching stale blk.40 KV!
                 if !mtp_synced && matches!(orig_mode, SpecMode::Mtp | SpecMode::Hybrid) {
                     sp.mode = if orig_mode == SpecMode::Hybrid { SpecMode::Lookup } else { SpecMode::Off };
                 }
-                let res = sp.step_speculative(&mut self.path_a, ctx, prof, tok, rem_budget);
+                let res = sp.step_speculative_with_params(
+                    &mut self.path_a,
+                    ctx,
+                    prof,
+                    tok,
+                    rem_budget,
+                    p.temperature,
+                    p.top_k,
+                    p.top_p,
+                    step_seed,
+                );
                 sp.mode = orig_mode;
                 let (accepted, gs) = res?;
                 let n_acc = accepted.len();
                 self.active[seq_idx].history = self.path_a.token_history().to_vec();
+                if mtp_synced {
+                    self.active[seq_idx].mtp_kv_synced_len = self.active[seq_idx].history.len();
+                }
                 self.metrics.path_a_steps += 1;
                 self.metrics.path_a_tokens += n_acc as u64;
                 self.metrics.path_a_gpu_ms += gs * 1e3;
@@ -924,9 +974,6 @@ impl DualPathEngine {
             }
 
             // Standard Path A single-token static CB decode (fused tile-argmax when greedy, full logits when temp > 0!)
-            if let Some(ref mut sp) = self.spec {
-                sp.flush_opt_to_engine(&self.path_a, ctx, prof)?;
-            }
             let need_logits = self.active[seq_idx].params.temperature > 1e-4;
             let (argmax_id, gs, _) = self.path_a.step_single_cb_with_logits(ctx, prof, tok, true, need_logits)?;
             self.active[seq_idx].history.push(tok);
@@ -952,8 +999,138 @@ impl DualPathEngine {
         }
         self.metrics.current_path = "B".to_string();
 
-        // Gather 1 token per active sequence (mixing short suffix prefill + live decode in ONE batch!)
+        // Fast Path C1: Path B Batched Speculative MTP (M=2) for concurrent multi-Agent greedy decode (B = 2..=16)!
+        // Reads DeltaNet states ONCE per 2 tokens, commits S_1 directly (zero rollback), and runs ONE batched blk.40 pass!
         let b = self.active.len();
+        let mtp_avail = self
+            .spec
+            .as_ref()
+            .map(|sp| matches!(sp.mode, SpecMode::Mtp | SpecMode::Hybrid) && sp.mtp_weights().is_some())
+            .unwrap_or(false);
+        let can_batch_spec = mtp_avail
+            && b >= 2
+            && b <= self.path_b.max_spec_batch()
+            && 2 * b <= self.path_b.max_batch
+            && self.active.iter().all(|s| {
+                if s.history.len() < s.prompt_tokens.len() || s.pending_tok.is_none() {
+                    return false;
+                }
+                if s.params.temperature > 1e-4 {
+                    return false;
+                }
+                let ctx_rem = self.max_ctx.saturating_sub(s.history.len() + 1);
+                let rem_budget = s
+                    .params
+                    .max_tokens
+                    .saturating_sub(s.generated.len())
+                    .min(ctx_rem);
+                if rem_budget < 2 {
+                    return false;
+                }
+                let already_primed = s.mtp_kv_synced_len == s.history.len() && s.next_draft.is_some();
+                let ready_to_prime = s.mtp_kv_synced_len + 1 == s.history.len() && s.next_draft.is_none();
+                already_primed || ready_to_prime
+            });
+
+        if can_batch_spec {
+            // 1. Prime any freshly-prefilled sequences in ONE batched blk.40 MTP call (~2.2 ms)!
+            let prime_indices: Vec<usize> = self
+                .active
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.mtp_kv_synced_len + 1 == s.history.len() && s.next_draft.is_none())
+                .map(|(idx, _)| idx)
+                .collect();
+            if !prime_indices.is_empty() {
+                let prime_entries: Vec<(u32, u32, u32)> = prime_indices
+                    .iter()
+                    .map(|&idx| {
+                        let s = &self.active[idx];
+                        (s.slot_id, (s.history.len() - 1) as u32, s.pending_tok.unwrap())
+                    })
+                    .collect();
+                let mtp_w = self.spec.as_ref().unwrap().mtp_weights().unwrap();
+                let (drafts, prime_gs) = self
+                    .path_b
+                    .step_batch_mtp_prime(&self.path_a, mtp_w, ctx, prof, &prime_entries)?;
+                for (&idx, &d) in prime_indices.iter().zip(drafts.iter()) {
+                    self.active[idx].next_draft = Some(d);
+                    self.active[idx].mtp_kv_synced_len = self.active[idx].history.len();
+                }
+                self.metrics.path_b_gpu_ms += prime_gs * 1e3;
+            }
+
+            // 2. Run ONE 2*B Batched Verify + ONE Fused Commit & Batched blk.40 Draft!
+            let max_ctx = self.max_ctx;
+            let req_meta: Vec<(u64, u32, u32)> = self
+                .active
+                .iter()
+                .map(|s| (s.req_id, s.pending_tok.unwrap(), s.next_draft.unwrap()))
+                .collect();
+            let spec_inputs: Vec<BatchSpecM2Input<'_>> = self
+                .active
+                .iter()
+                .map(|s| {
+                    let ctx_rem = max_ctx.saturating_sub(s.history.len() + 1);
+                    let rem_budget = s
+                        .params
+                        .max_tokens
+                        .saturating_sub(s.generated.len())
+                        .min(ctx_rem);
+                    BatchSpecM2Input {
+                        slot_id: s.slot_id,
+                        pos0: s.history.len() as u32,
+                        base_tok: s.pending_tok.unwrap(),
+                        draft_tok: s.next_draft.unwrap(),
+                        history_before: &s.history,
+                        rem_budget,
+                    }
+                })
+                .collect();
+
+            let mtp_w = self.spec.as_ref().unwrap().mtp_weights().unwrap();
+            let out = self
+                .path_b
+                .step_batch_spec_m2(&self.path_a, mtp_w, ctx, prof, &spec_inputs)?;
+
+            let tot_acc: usize = out.accepted_tokens.iter().map(|v| v.len()).sum();
+            self.metrics.path_b_steps += 1;
+            self.metrics.path_b_tokens += tot_acc as u64;
+            self.metrics.path_b_gpu_ms += (out.verify_gpu_s + out.commit_draft_gpu_s) * 1e3;
+            if let Some(ref mut sp) = self.spec {
+                sp.stats.verify_calls += 1;
+                sp.stats.total_accepted_tokens += tot_acc as u64;
+                sp.stats.draft_proposed += b as u64;
+                sp.stats.draft_accepted += out.draft_accepted as u64;
+                sp.stats.mtp_triggers += b as u64;
+                sp.stats.mtp_draft_proposed += b as u64;
+                sp.stats.mtp_draft_accepted += out.draft_accepted as u64;
+                sp.stats.total_verify_ms += out.verify_gpu_s * 1e3;
+                sp.stats.total_draft_ms += out.commit_draft_gpu_s * 1e3;
+            }
+
+            for (i, &(req_id, base_tok, draft_tok)) in req_meta.iter().enumerate() {
+                if let Some(idx) = self.active.iter().position(|s| s.req_id == req_id) {
+                    let acc = &out.accepted_tokens[i];
+                    self.active[idx].history.push(base_tok);
+                    if acc.len() == 2 {
+                        self.active[idx].history.push(draft_tok);
+                    }
+                    self.active[idx].mtp_kv_synced_len = self.active[idx].history.len();
+                    self.active[idx].next_draft = out.next_drafts[i];
+                    for &t_out in acc {
+                        if self.emit_token(idx, t_out, "B") {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            self.publish_metrics();
+            return Ok(true);
+        }
+
+        // Standard Path B: gather 1 token per active sequence (mixing short suffix prefill + live decode in ONE batch!)
         let step_meta: Vec<(u64, u32, u32, u32, bool)> = self
             .active
             .iter()
@@ -1010,6 +1187,7 @@ impl DualPathEngine {
         for (&(req_id, _, _, fed_tok, should_emit), &pred_tok) in step_meta.iter().zip(preds.iter()) {
             if let Some(idx) = self.active.iter().position(|s| s.req_id == req_id) {
                 self.active[idx].history.push(fed_tok);
+                self.active[idx].next_draft = None;
                 if should_emit {
                     self.emit_token(idx, pred_tok, "B");
                 }
